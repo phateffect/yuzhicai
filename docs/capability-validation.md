@@ -1,0 +1,114 @@
+# Gondolin capability validation
+
+## Environment
+
+- Validation date: 2026-12-05.
+- Host: Linux x86_64, Debian 13 kernel 6.12.
+- Node.js: 24.15.0 via mise.
+- Gondolin SDK: 0.14.0.
+- QEMU: 10.0.13 (`qemu-system-x86_64`).
+- Contract guest image: `yuzhicai-coding-base:test`, build ID `6ef0096d-6e55-5019-9238-5b7bcdcda7ad`, containing Git 2.52.1, mise 2025.8.20, OpenJDK 17, Gradle 8.14.4, Node.js 24, pnpm 10.33.4, Python 3.12 and uv 0.10.2.
+- krun: NOT AVAILABLE because `/dev/kvm` is absent.
+- SDK references: [SDK reference](https://earendil-works.github.io/gondolin/sdk/), [VM backends](https://earendil-works.github.io/gondolin/backends/), [network access](https://earendil-works.github.io/gondolin/network-access/), [secrets](https://github.com/earendil-works/gondolin/blob/main/docs/secrets.md).
+
+## Results
+
+| Capability | krun | QEMU | Evidence |
+|---|---|---|---|
+| Create and exec | NOT VERIFIED | PASS | Real VM created; `env`, `sh`, `curl`, `cat` executed. |
+| Native checkpoint creation | NOT VERIFIED | PASS | Real qcow2 checkpoint created. |
+| Concurrent restore isolation | NOT VERIFIED | PASS | Two restored VMs initially contained `base`; changing one did not change the other. |
+| Snapshot deletion and cleanup | NOT VERIFIED | PASS | VMs destroyed, checkpoint and temporary server removed. |
+| Exact-host HTTP header replacement | NOT VERIFIED | PASS | A host-side HTTP service received the configured Authorization value. |
+| Guest credential isolation | NOT VERIFIED | PASS | Guest `env` did not contain either canary; checkpoint bytes did not contain either canary. |
+| Network profile rotation on restore | NOT VERIFIED | PASS | Restored VM used only the newly compiled profile and upstream received the new value. |
+| Internal destination control | NOT VERIFIED | PASS | Only the explicit non-loopback host/IP was allowed through `allowedInternal`. |
+| Private Git HTTPS clone | NOT VERIFIED | PASS | Real authenticated smart-HTTP clone succeeded with a read-only Authorization header and a validated test certificate. |
+| Gradle private dependencies | NOT VERIFIED | PASS | Real POM and JAR downloaded from the authenticated HTTPS Maven fixture. |
+| pnpm private dependencies | NOT VERIFIED | PASS | Real metadata and package tarball downloaded and installed from the authenticated HTTPS npm fixture. |
+| uv private dependencies | NOT VERIFIED | PASS | Real wheel downloaded and installed from the authenticated HTTPS PyPI fixture. |
+| Java/Node/Python/Git CA compatibility | NOT VERIFIED | PASS | Verified with Java 17 PKCS12 truststore, Node 24 CA file, Python/uv native TLS and Git/OpenSSL. |
+| External client reconnection | NOT VERIFIED | PASS (while creator is alive) | A second process successfully ran `gondolin exec --sock <id>` before creator exit. |
+| Foreground command execution | NOT VERIFIED | PASS | Real CLI run forwarded output, returned 0 for success and 23 for a command exiting 23, and cleaned up each VM. |
+| Native PTY | NOT VERIFIED | PASS | A CLI run wrapped in a real pseudo-terminal reported TTY stdin/stdout in the guest and printed `pty-ok`. |
+| In-process native launch/dispose | NOT VERIFIED | PASS | `launch` restored and initialized a VM; the returned native VM executed `cat`, and `dispose` cleaned it up. |
+| Detached delivery | NOT VERIFIED | VERIFIED UNSUPPORTED | `yzc run --detach --json` returned the expected capability error instead of an invalid descriptor. |
+| Lifetime independent of creator | NOT VERIFIED | VERIFIED UNSUPPORTED | The same session was not alive after creator exit; `yzc run --detach` fails closed, while foreground run and in-process launch keep the creator alive. |
+
+PASS means a real Gondolin execution, not an SDK double. Unit tests and fake-backend integration tests are not counted as Provider evidence.
+
+## Commands and outcomes
+
+Real QEMU contract:
+
+```bash
+NODE_USE_ENV_PROXY=1 \
+HTTPS_PROXY=http://192.168.31.101:2080 \
+YZC_RUN_GONDOLIN_CONTRACT=1 \
+mise exec -- pnpm exec vitest run tests/contract -t "qemu:"
+```
+
+Outcome: 1 test passed, krun filtered out. The contract created, authenticated, checkpointed, restored, rotated credentials, verified isolation and cleaned resources.
+
+The registry download requires Node's explicit environment-proxy opt-in. Gondolin's own upstream HTTP egress does not support an upstream HTTP proxy; this is not used as a fallback.
+
+Real doctor check:
+
+```bash
+NODE_USE_ENV_PROXY=1 \
+HTTPS_PROXY=http://192.168.31.101:2080 \
+GIT_READONLY_AUTH=dummy-readonly \
+NEXUS_READONLY_AUTH=dummy-readonly \
+node dist/cli/main.js doctor --config examples/config.toml --state .yzc/doctor --json
+```
+
+Outcome: Node, QEMU, template, capabilities, secret references and expiration checks passed. Detached delivery remained a warning; foreground run and in-process launch do not require independent lifetime. Dummy values were non-secret test fixtures, and the generated state directory was removed.
+
+Real project end-to-end:
+
+```bash
+NODE_EXTRA_CA_CERTS=.tools/uvca/certificate.pem \
+YZC_FIXTURE_CA_DIR=.tools/uvca \
+NODE_USE_ENV_PROXY=1 \
+HTTPS_PROXY=http://192.168.31.101:2080 \
+YZC_RUN_GONDOLIN_CONTRACT=1 \
+mise exec -- pnpm exec vitest run tests/contract/gondolin-e2e.test.ts
+```
+
+The fixed test CA is loaded by the Vitest host process as well as CLI children. This is required for in-process `launch`: Gondolin's host-side egress must trust the fixture certificate. Loading it only in CLI children caused the host-side launch fetch to fail with 502.
+
+Outcome: doctor, authenticated HTTPS clean prepare, incremental prepare, resolve, snapshot listing, GC dry-run and native restore all passed. The restored workspace contained the `mise run prepare` output and the expected Git commit, and the checkpoint contained no test credential. Foreground run returned 0 and printed `foreground-ok`; a real PTY run printed `pty-ok`; a command exiting 23 produced CLI exit code 23; detached run returned the expected capability error. In-process `launch` returned a working native VM and `dispose` completed successfully. Final `gondolin list` reported `No running sessions.`
+
+The fixture runs its HTTPS server and CLI processes asynchronously in the same test process. An earlier TLS failure was caused by synchronous process spawning that blocked the fixture's event loop, not by Provider TLS behavior.
+
+Private package registry contract:
+
+```bash
+NODE_EXTRA_CA_CERTS=.tools/uvca/certificate.pem \
+YZC_FIXTURE_CA_DIR=.tools/uvca \
+NODE_USE_ENV_PROXY=1 \
+HTTPS_PROXY=http://192.168.31.101:2080 \
+YZC_RUN_GONDOLIN_CONTRACT=1 \
+mise exec -- pnpm exec vitest run tests/contract/gondolin-packages.test.ts
+```
+
+Outcome: Maven POM/JAR, npm metadata/tarball and PyPI wheel all downloaded successfully with the read-only Authorization header and TLS verification. Java 17 used a PKCS12 truststore containing the Gondolin CA; pnpm and uv used the guest CA bundle.
+
+Final local gates: `pnpm build` and `pnpm typecheck` passed; 78 tests passed across unit and integration suites; `pnpm test:integration` passed 40 tests; default `pnpm test:contract` exited 0 with 5 real tests explicitly skipped because they were not requested. Skipped tests are not counted as Provider evidence.
+
+## Disposition
+
+The revised mandatory Gondolin/QEMU consumption acceptance passes: foreground command execution, exit-code propagation, native PTY, in-process native handles and cleanup were all exercised against the real provider. Detached delivery is conditionally not applicable and remains explicitly unsupported because the VM stops with its creator. krun remains unavailable and unverified on this host; no daemon or supervisor was introduced.
+
+## Filesystem facts from SDK source and documentation
+
+- `vm.checkpoint(path)` stops the source VM and writes a disk-only qcow2 checkpoint.
+- A resumed VM receives a fresh qcow2 overlay.
+- VFS providers and tmpfs mounts are not included in disk checkpoints.
+- yuzhicai sets `tmpfs: {}` so the normal scratch paths stay on the root disk and become checkpointable; external VFS mounts remain excluded.
+- `VmCheckpoint.load(path)` followed by `resume(currentOptions)` is required so an old in-memory VM configuration cannot supply stale credentials.
+
+## Remaining validation work
+
+1. Run the krun matrix on a host with read/write `/dev/kvm`.
+2. Detached delivery remains unsupported on Gondolin. Only enable `yzc run --detach` if a future provider-supported lifecycle proves creator independence, external access, persistent authentication and consumer lifecycle management; do not add a daemon or supervisor.

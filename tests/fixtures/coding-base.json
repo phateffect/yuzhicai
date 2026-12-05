@@ -1,0 +1,30 @@
+{
+  "arch": "x86_64",
+  "distro": "alpine",
+  "alpine": {
+    "version": "3.23.0",
+    "kernelPackage": "linux-virt",
+    "kernelImage": "vmlinuz-virt",
+    "rootfsPackages": [
+      "linux-virt",
+      "rng-tools",
+      "bash",
+      "ca-certificates",
+      "curl",
+      "git",
+      "mise",
+      "nodejs",
+      "npm",
+      "pnpm",
+      "uv",
+      "python3",
+      "openjdk17",
+      "gradle",
+      "e2fsprogs-extra"
+    ],
+    "initramfsPackages": []
+  },
+  "rootfs": {
+    "sizeMb": 4096
+  }
+}

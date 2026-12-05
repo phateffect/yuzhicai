@@ -1,0 +1,45 @@
+{
+  "name": "yuzhicai",
+  "version": "0.1.0",
+  "description": "A mise-native, multi-backend development environment snapshot manager",
+  "type": "module",
+  "private": true,
+  "packageManager": "pnpm@12.26.0",
+  "bin": {
+    "yzc": "./dist/cli/main.js"
+  },
+  "exports": {
+    ".": "./dist/core/yuzhicai.js"
+  },
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run tests/unit tests/integration",
+    "test:contract": "vitest run tests/contract",
+    "test:integration": "vitest run tests/integration",
+    "db:generate": "drizzle-kit generate",
+    "dev": "tsx src/cli/main.ts"
+  },
+  "dependencies": {
+    "@earendil-works/gondolin": "0.14.0",
+    "better-sqlite3": "13.2.0",
+    "commander": "15.1.0",
+    "drizzle-orm": "0.45.4",
+    "p-queue": "10.0.0",
+    "pino": "10.4.0",
+    "smol-toml": "1.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "24.19.4",
+    "drizzle-kit": "0.31.11",
+    "pino-pretty": "13.2.0",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

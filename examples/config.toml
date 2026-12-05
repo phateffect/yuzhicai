@@ -1,0 +1,44 @@
+[defaults]
+backend = "local"
+network = "public"
+retention = 3
+concurrency = 4
+
+[backends.local]
+driver = "gondolin"
+template = "alpine-base:latest"
+# Set vmm = "krun" when /dev/kvm is available.
+vmm = "qemu"
+concurrency = 3
+memory = "2G"
+cpus = 2
+rootfsSize = "8G"
+
+[network-profiles.public]
+
+[network-profiles.company]
+allowed = ["git.example.com", "nexus.example.com"]
+
+[network-profiles.company.headers."git.example.com"]
+Authorization = "env:GIT_READONLY_AUTH"
+
+[network-profiles.company.headers."nexus.example.com"]
+Authorization = "env:NEXUS_READONLY_AUTH"
+
+[network-profiles.company.paths."nexus.example.com"]
+allow = ["/repository/"]
+
+[projects.mise]
+repository = "https://github.com/jdx/mise.git"
+branch = "main"
+backends = ["local"]
+network = "public"
+enabled = true
+trusted = false
+
+[projects.private-example]
+repository = "https://git.example.com/team/private-example.git"
+backends = ["local"]
+network = "company"
+enabled = false
+trusted = true

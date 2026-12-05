@@ -1,0 +1,67 @@
+# AGENTS.md
+
+## Purpose
+
+yuzhicai is a standalone mise-native development environment snapshot manager. The implementation baseline is `SPEC.md`. The current scope is Gondolin P0 validation plus P1–P2, with explicit krun/QEMU support. Do not add cloud drivers, Server Mode, Shogun integration or SPEC non-goals.
+
+## Commands
+
+Use mise and pnpm:
+
+```bash
+mise install
+mise exec -- pnpm install
+mise exec -- pnpm build
+mise exec -- pnpm typecheck
+mise exec -- pnpm test
+mise exec -- pnpm test:integration
+mise exec -- pnpm test:contract
+```
+
+Run the real QEMU contract only when intended:
+
+```bash
+NODE_USE_ENV_PROXY=1 HTTPS_PROXY=http://192.168.31.101:2080 \
+YZC_RUN_GONDOLIN_CONTRACT=1 \
+mise exec -- pnpm exec vitest run tests/contract -t "qemu:"
+```
+
+Use the proxy only for downloads when needed. Never disable TLS verification.
+
+## Structure
+
+- `src/config`: validated TOML and atomic Config Store.
+- `src/network` and `src/backends/gondolin/network.ts`: secret resolution and policy compilation.
+- `src/backends`: internal Backend contract and real Gondolin adapter.
+- `src/db` and `migrations`: Drizzle schema and migrations.
+- `src/prepare`: Git/mise orchestration.
+- `src/snapshots`: resolve, retention and GC.
+- `src/core`: public environment-management API and recovery.
+- `src/cli`: Commander interface and stable JSON.
+
+## Security invariants
+
+- Real credentials may exist only in the control plane and backend egress proxy.
+- Never inject real secrets into guest env/files, Git config, snapshots, logs or API output.
+- Use HTTPS repository URLs without embedded credentials.
+- Require explicit project trust for credentialed profiles.
+- Use exact hosts; `allowedInternal` is required for internal addresses.
+- Recompile network policy on every create/restore and load checkpoints from disk.
+- Fail closed on unverified capabilities. Do not silently switch VMM or enable detached Run without independent-lifetime, external-access and persistent-authentication proof. Foreground Run and in-process launch use the Embedded lifecycle.
+- Unit doubles and fake backends are not real Provider contract evidence.
+
+## Reliability
+
+- Only publish after every prepare step succeeds.
+- Keep old heads on failure and prevent older publication in an `IMMEDIATE` transaction.
+- Use SQLite leases for cross-process exclusion; p-queue alone is insufficient.
+- Respect pins, active leases and delivered sandboxes during GC.
+- Do not destroy delivered sandboxes during recovery.
+
+## Changes
+
+- Write focused tests before implementation and run the relevant suite after each change.
+- Generate migrations with `mise exec -- pnpm db:generate`; do not create a second hand-maintained schema.
+- Keep `README.md`, `SPEC.md`, `AGENTS.md` and `docs/capability-validation.md` consistent with actual behavior.
+- Record important decisions as short ADRs in `docs/adr`.
+- Do not initialize Git, commit, push or create unrelated artifacts unless the user asks.

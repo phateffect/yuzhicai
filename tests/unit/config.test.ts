@@ -1,0 +1,175 @@
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { resolvePaths } from "../../src/config/paths.js";
+import {
+  parseConfig,
+  projectIdFromRepository,
+  validateProjectTrust,
+  type Config,
+  type ProjectSpec,
+} from "../../src/config/schema.js";
+import { ConfigStore } from "../../src/config/store.js";
+
+const temporaryDirectories: string[] = [];
+
+async function temporaryDirectory(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "yzc-config-"));
+  temporaryDirectories.push(directory);
+  return directory;
+}
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
+
+function publicProject(): ProjectSpec {
+  return {
+    repository: "https://example.test/team/app.git",
+    backends: ["local"],
+    enabled: true,
+    trusted: false,
+  };
+}
+
+function configWithPrivateProfile(): Config {
+  return parseConfig({
+    defaults: { backend: "local", network: "company" },
+    backends: { local: { driver: "gondolin", template: "coding-base" } },
+    "network-profiles": {
+      company: {
+        headers: { "git.example.test": { Authorization: "env:GIT_READONLY_AUTH" } },
+      },
+    },
+    projects: { app: { ...publicProject(), network: "company", trusted: true } },
+  });
+}
+
+describe("resolvePaths", () => {
+  it("honors XDG directories and explicit overrides", () => {
+    const xdg = resolvePaths({
+      home: "/home/test",
+      env: { XDG_CONFIG_HOME: "/cfg", XDG_DATA_HOME: "/data" },
+    });
+    expect(xdg.configFile).toBe("/cfg/yuzhicai/config.toml");
+    expect(xdg.stateDir).toBe("/data/yuzhicai");
+    expect(xdg.databaseFile).toBe("/data/yuzhicai/yuzhicai.db");
+
+    const overridden = resolvePaths({ home: "/home/test", env: {}, configFile: "/tmp/custom.toml", stateDir: "/tmp/state" });
+    expect(overridden.configFile).toBe("/tmp/custom.toml");
+    expect(overridden.snapshotsDir).toBe("/tmp/state/snapshots");
+  });
+});
+
+describe("parseConfig", () => {
+  it("parses defaults and preserves secret references", () => {
+    const config = configWithPrivateProfile();
+    expect(config.backends.local).toMatchObject({ vmm: "krun", concurrency: 3, memory: "2G", cpus: 2 });
+    expect(config.projects.app).toMatchObject({ workspace: "/workspace/app", enabled: true, trusted: true });
+    expect(config["network-profiles"].company?.headers["git.example.test"]?.Authorization).toBe("env:GIT_READONLY_AUTH");
+  });
+
+  it("supports QEMU as an explicit Gondolin VMM", () => {
+    const config = parseConfig({
+      backends: { local: { driver: "gondolin", template: "coding-base", vmm: "qemu" } },
+    });
+    expect(config.backends.local?.vmm).toBe("qemu");
+  });
+
+  it.each([
+    "http://example.test/app.git",
+    "https://user:password@example.test/app.git",
+    "ssh://git@example.test/app.git",
+  ])("rejects insecure or credentialed repository URL %s", (repository) => {
+    expect(() => parseConfig({ projects: { app: { ...publicProject(), repository } } })).toThrow(/HTTPS|credentials/i);
+  });
+
+  it("rejects wildcard hosts and literal secrets", () => {
+    expect(() => parseConfig({
+      "network-profiles": {
+        company: { headers: { "*.example.test": { Authorization: "env:TOKEN" } } },
+      },
+    })).toThrow(/exact host/i);
+    expect(() => parseConfig({
+      "network-profiles": {
+        company: { headers: { "git.example.test": { Authorization: "Bearer real-token" } } },
+      },
+    })).toThrow(/env:/i);
+  });
+
+  it("rejects unknown backends, profiles and unsafe project IDs", () => {
+    expect(() => parseConfig({ projects: { app: publicProject() } })).toThrow(/unknown backend/i);
+    expect(() => parseConfig({ projects: { app: { ...publicProject(), backends: [], network: "missing" } } })).toThrow(/unknown network/i);
+    expect(() => parseConfig({ projects: { "../app": { ...publicProject(), backends: [] } } })).toThrow(/project ID/i);
+  });
+
+  it("requires explicit trust for profiles containing credentials", () => {
+    const config = configWithPrivateProfile();
+    config.projects.app!.trusted = false;
+    expect(() => validateProjectTrust(config, "app")).toThrow(/trusted/i);
+    expect(() => parseConfig({
+      backends: { local: { driver: "gondolin", template: "coding-base" } },
+      "network-profiles": config["network-profiles"],
+      projects: { app: { ...publicProject(), network: "company" } },
+    })).toThrow(/trusted/i);
+  });
+
+  it("validates path rules and positive limits", () => {
+    expect(() => parseConfig({ defaults: { retention: 0 } })).toThrow();
+    expect(() => parseConfig({
+      "network-profiles": { public: { paths: { "example.test": { allow: ["relative"] } } } },
+    })).toThrow(/absolute/i);
+  });
+
+  it("derives a safe project ID from a repository", () => {
+    expect(projectIdFromRepository("https://example.test/team/My%20App.git")).toBe("my-app");
+    expect(projectIdFromRepository("https://example.test/team/app/")).toBe("app");
+  });
+});
+
+describe("ConfigStore", () => {
+  it("loads a missing file as empty config and atomically round-trips TOML", async () => {
+    const directory = await temporaryDirectory();
+    const configFile = join(directory, "nested", "config.toml");
+    const store = new ConfigStore(configFile);
+    expect(await store.load()).toEqual(parseConfig({}));
+
+    await store.update((config) => {
+      config.backends.local = { driver: "gondolin", template: "coding-base", concurrency: 3, vmm: "krun", memory: "2G", cpus: 2 };
+      config.projects.app = publicProject();
+      config["network-profiles"].company = {
+        allowed: [],
+        denied: [],
+        headers: { "git.example.test": { Authorization: "env:GIT_READONLY_AUTH" } },
+        paths: {},
+      };
+    });
+
+    const text = await readFile(configFile, "utf8");
+    expect(text).toContain("env:GIT_READONLY_AUTH");
+    expect((await store.load()).projects.app?.repository).toBe(publicProject().repository);
+    expect(await readdir(join(directory, "nested"))).toEqual(["config.toml"]);
+  });
+
+  it("serializes concurrent updates without losing projects", async () => {
+    const directory = await temporaryDirectory();
+    const store = new ConfigStore(join(directory, "config.toml"));
+    await Promise.all(Array.from({ length: 12 }, (_, index) => store.update((config) => {
+      config.projects[`app-${index}`] = { ...publicProject(), backends: [] };
+    })));
+    expect(Object.keys(await store.load())).not.toHaveLength(0);
+    expect(Object.keys((await store.load()).projects)).toHaveLength(12);
+  });
+
+  it("does not write when an update is invalid", async () => {
+    const directory = await temporaryDirectory();
+    const configFile = join(directory, "config.toml");
+    const store = new ConfigStore(configFile);
+    await expect(store.update((config) => {
+      config.projects.app = { ...publicProject(), repository: "https://user:secret@example.test/app.git" };
+    })).rejects.toThrow(/credentials/i);
+    await expect(readFile(configFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readdir(directory)).toEqual([]);
+  });
+});
