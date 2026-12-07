@@ -740,7 +740,7 @@ Cleanup Temporary Sandbox
 
 ### 12.3 Incremental Prepare
 
-默认优先复用最新有效 Snapshot。
+默认优先复用最新有效 Snapshot。Prepare、Resolve 和 Run 都会检查快照记录的来源是否与当前配置匹配。来源包含仓库、分支、工作目录、项目的 mise 信任状态、Driver 和模板。旧快照缺少来源记录时仍可列出和 pin，重新预热后才能恢复。
 
 ```text
 Restore Latest Snapshot
@@ -793,7 +793,7 @@ Snapshot 视为不可变制品。
 
 latest 是元数据指针，而不是可变 Snapshot。
 
-发布必须原子化。
+发布必须原子化。发布事务检查 Prepare 租约仍有效并属于当前任务。长时间 Provider 或 mise 操作期间续租。Snapshot Reference 和过期时间由 Backend 返回，Gondolin 负责本地 checkpoint 路径。
 
 禁止：
 
@@ -816,7 +816,7 @@ latest 是元数据指针，而不是可变 Snapshot。
 
 如果 Provider 存在 Snapshot TTL，必须提前预热，避免 latest 过期。
 
-GC 必须尊重活跃的恢复操作及有效的保留租约。
+GC 必须尊重活跃的恢复操作及有效的保留租约。GC 在 SQLite 事务里重新检查保护状态并认领待删除快照。认领后的快照无法 pin 或 restore，Provider 删除失败后可由下次 GC 重试。
 
 外部消费者直接使用原生 SDK 时，yuzhicai 无法天然感知所有使用情况，因此应提供显式 pin / lease 机制。
 
@@ -880,7 +880,7 @@ yzc run kt-mixer --ref feature/foo -- pi
 
 1. Resolve 最新有效 Snapshot。
 2. Restore 独立 Sandbox。
-3. 应用用户选择的 Network Profile。
+3. 应用用户选择的 Network Profile。项目对最终生效的 Profile 的信任校验在解析凭证和首次预热之前完成。
 4. Git Fetch。
 5. Checkout 指定 branch、tag 或 commit。
 6. 执行 mise install。
@@ -1481,6 +1481,8 @@ yuzhicai/
 此阶段结束后，yuzhicai 应成为完整可独立使用的工具。
 
 ### P3 — Cloud Backends
+
+当前优先接入阿里云 E2B，使用 TOML 中的 `driver = "e2b"` 与 `provider = "aliyun"`，通过环境变量提供 API Key 和端点。首版仅接收空的 public 网络 Profile，覆盖第二代沙箱的 prepare、快照恢复、前台命令和 GC。快照需要 Team 开通权限。私有凭证注入、细粒度网络规则、PTY、原生 Handle 和 Detached Run 等待独立验证。Gondolin 保留为显式本地后端。
 
 实现：
 

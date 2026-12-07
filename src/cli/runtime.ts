@@ -1,4 +1,3 @@
-import { BackendRegistry } from "../backends/registry.js";
 import { resolvePaths } from "../config/paths.js";
 import { ConfigStore } from "../config/store.js";
 import { Yuzhicai } from "../core/yuzhicai.js";
@@ -13,12 +12,10 @@ export async function createRuntime(options: RuntimeFactoryOptions = {}): Promis
   const store = new ConfigStore(paths.configFile);
   const config = await store.load();
   const db = createDatabase(paths.databaseFile);
-  const registry = new BackendRegistry(config);
   const core = new Yuzhicai({
     db,
     config,
     store,
-    backend: (id) => registry.get(id),
     snapshotsDir: paths.snapshotsDir,
     jobsDir: paths.jobsDir,
     ...(options.signal ? { signal: options.signal } : {}),

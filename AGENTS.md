@@ -2,7 +2,7 @@
 
 ## Purpose
 
-yuzhicai is a standalone mise-native development environment snapshot manager. The implementation baseline is `SPEC.md`. The current scope is Gondolin P0 validation plus P1–P2, with explicit krun/QEMU support. Do not add cloud drivers, Server Mode, Shogun integration or SPEC non-goals.
+yuzhicai is a standalone mise-native development environment snapshot manager. The implementation baseline is `SPEC.md`. The current scope is standalone prepare and snapshot management with Aliyun E2B prioritized and explicit Gondolin krun/QEMU support. Do not add other cloud providers, Server Mode, Shogun integration or SPEC non-goals.
 
 ## Commands
 
@@ -32,7 +32,7 @@ Use the proxy only for downloads when needed. Never disable TLS verification.
 
 - `src/config`: validated TOML and atomic Config Store.
 - `src/network` and `src/backends/gondolin/network.ts`: secret resolution and policy compilation.
-- `src/backends`: internal Backend contract and real Gondolin adapter.
+- `src/backends`: internal Backend contract, Aliyun E2B adapter and Gondolin adapter.
 - `src/db` and `migrations`: Drizzle schema and migrations.
 - `src/prepare`: Git/mise orchestration.
 - `src/snapshots`: resolve, retention and GC.
@@ -44,7 +44,7 @@ Use the proxy only for downloads when needed. Never disable TLS verification.
 - Real credentials may exist only in the control plane and backend egress proxy.
 - Never inject real secrets into guest env/files, Git config, snapshots, logs or API output.
 - Use HTTPS repository URLs without embedded credentials.
-- Require explicit project trust for credentialed profiles.
+- Require explicit project trust for the effective credentialed profile, including run-time overrides.
 - Use exact hosts; `allowedInternal` is required for internal addresses.
 - Recompile network policy on every create/restore and load checkpoints from disk.
 - Fail closed on unverified capabilities. Do not silently switch VMM or enable detached Run without independent-lifetime, external-access and persistent-authentication proof. Foreground Run and in-process launch use the Embedded lifecycle.
@@ -53,9 +53,10 @@ Use the proxy only for downloads when needed. Never disable TLS verification.
 ## Reliability
 
 - Only publish after every prepare step succeeds.
-- Keep old heads on failure and prevent older publication in an `IMMEDIATE` transaction.
+- Keep old heads on failure and verify snapshot ordering and prepare lease ownership in the publication `IMMEDIATE` transaction.
 - Use SQLite leases for cross-process exclusion; p-queue alone is insufficient.
-- Respect pins, active leases and delivered sandboxes during GC.
+- Reuse snapshots with verified project and backend source metadata.
+- Recheck pins, active leases and delivered sandboxes when claiming a snapshot for GC.
 - Do not destroy delivered sandboxes during recovery.
 
 ## Changes

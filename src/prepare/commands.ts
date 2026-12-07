@@ -1,3 +1,5 @@
+import { posix } from "node:path";
+import type { Command } from "../backends/types.js";
 import type { ProjectSpec } from "../config/schema.js";
 
 export function cloneCommand(project: ProjectSpec): string[] {
@@ -26,4 +28,16 @@ export function miseCommands(project: ProjectSpec): string[][] {
     ["mise", "install"],
     ["mise", "run", "prepare"],
   ];
+}
+
+
+export function workspaceCommands(
+  project: ProjectSpec,
+  source: { clone: true } | { clone: false; ref?: string },
+): Command[] {
+  const cwd = project.workspace!;
+  const git: Command[] = source.clone
+    ? [{ argv: ["mkdir", "-p", posix.dirname(cwd)] }, { argv: cloneCommand(project) }]
+    : [{ argv: fetchCommand(), cwd }, { argv: source.ref ? checkoutCommand(source.ref) : resetCommand(project), cwd }];
+  return [...git, ...miseCommands(project).map((argv) => ({ argv, cwd }))];
 }

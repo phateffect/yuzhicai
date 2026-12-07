@@ -10,6 +10,7 @@ import { insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
 import { registerManagedSandbox } from "../../src/db/sandboxes.js";
 import { Yuzhicai } from "../../src/core/yuzhicai.js";
 import { UnsupportedCapabilityError } from "../../src/core/errors.js";
+import { snapshotSource } from "../../src/snapshots/source.js";
 import { FakeBackend } from "../helpers/fake-backend.js";
 
 let directory: string;
@@ -50,7 +51,7 @@ function seedSnapshot(id = "snapshot-1"): void {
   insertSnapshot(db, {
     id, projectId: "app", backendId: "local", providerSnapshotRef: `/fake/${id}.qcow2`,
     templateRef: "coding-base", gitCommit: "base-commit", createdAt: "2026-12-04T00:00:00.000Z",
-    expiresAt: null, status: "pending", metadata: "{}",
+    expiresAt: null, status: "pending", metadata: JSON.stringify({ source: snapshotSource(config.projects.app!, config.backends.local!) }),
   });
   publishSnapshot(db, id);
 }
@@ -110,6 +111,28 @@ describe("Yuzhicai concurrency", () => {
 });
 
 describe("Yuzhicai environment consumption", () => {
+  it("rejects credentialed overrides before preparing a missing snapshot", async () => {
+    config["network-profiles"].private = {
+      denied: [], paths: {}, headers: { "example.test": { Authorization: "env:GIT_TOKEN" } },
+    };
+    await expect(core.launch({ project: "app", network: "private" })).rejects.toThrow(/explicitly trusted/i);
+    expect(backend.operations).toEqual([]);
+  });
+
+  it.each([
+    ["repository", "https://example.test/replacement.git"],
+    ["workspace", "/workspace/replacement"],
+  ] as const)("rejects reuse after %s changes", async (field, value) => {
+    const first = await core.prepare("app");
+    config.projects.app![field] = value;
+    await expect(core.launch({ project: "app", ifMissing: "fail" })).rejects.toThrow(/snapshot/i);
+    const replacement = await core.prepare("app");
+    expect(replacement.id).not.toBe(first.id);
+    expect(backend.operations.filter((operation) => operation === "create")).toHaveLength(2);
+    expect(backend.operations.some((operation) => operation.startsWith("restore:"))).toBe(false);
+    expect(backend.commands.findLast(({ argv }) => argv[1] === "clone")?.argv).toContain(value);
+  });
+
   it("launches an initialized native handle and transfers disposal ownership", async () => {
     seedSnapshot();
     const environment = await core.launch({ project: "app", ref: "feature/demo" });
@@ -145,7 +168,7 @@ describe("Yuzhicai environment consumption", () => {
 
   it("prepares a missing snapshot by default for foreground run", async () => {
     const result = await core.run({ project: "app", command: ["true"] });
-    expect(result.descriptor.snapshotRef).toContain("snapshots");
+    expect(result.descriptor.snapshotRef).toMatch(/^fake-snapshot:/);
     expect(backend.operations.map((operation) => operation.split(":")[0])).toEqual([
       "create", "snapshot", "destroy", "restore", "destroy",
     ]);

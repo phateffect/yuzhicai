@@ -10,6 +10,7 @@ import { createDatabase } from "../../src/db/database.js";
 import { insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
 import { createJob } from "../../src/db/jobs.js";
 import { Yuzhicai } from "../../src/core/yuzhicai.js";
+import { snapshotSource } from "../../src/snapshots/source.js";
 import { FakeBackend } from "../helpers/fake-backend.js";
 
 let directory: string;
@@ -78,7 +79,9 @@ function seedSnapshot(id = "snapshot-1") {
     insertSnapshot(runtime.db, {
       id, projectId: "app", backendId: "local", providerSnapshotRef: `/fake/${id}.qcow2`,
       templateRef: "coding-base", gitCommit: "a82f9c1", createdAt: "2026-12-04T00:00:00.000Z",
-      expiresAt: null, status: "pending", metadata: "{}",
+      expiresAt: null, status: "pending", metadata: JSON.stringify({
+        source: snapshotSource(runtime.config.projects.app!, runtime.config.backends.local!),
+      }),
     });
     publishSnapshot(runtime.db, id);
   };

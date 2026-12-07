@@ -1,0 +1,29 @@
+import { createHash } from "node:crypto";
+import type { BackendSpec, ProjectSpec } from "../config/schema.js";
+import type { AppDatabase } from "../db/database.js";
+import { getSnapshot, getSnapshotHead, type Snapshot } from "../db/snapshots.js";
+
+export function snapshotSource(project: ProjectSpec, backend: BackendSpec): string {
+  return createHash("sha256").update(JSON.stringify([
+    project.repository, project.workspace, project.branch, project.trusted, backend.driver, backend.template,
+    ...(backend.driver === "e2b" ? [backend.provider] : []),
+  ])).digest("hex");
+}
+
+export function snapshotMetadata(snapshot: Snapshot): { source?: string; workspace?: string; prepareJobId?: string } {
+  try {
+    return JSON.parse(snapshot.metadata) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+export function reusableHead(
+  db: AppDatabase, projectId: string, backendId: string, source: string, now: number,
+): Snapshot | undefined {
+  const head = getSnapshotHead(db, projectId, backendId);
+  const snapshot = head && getSnapshot(db, head.snapshotId);
+  if (!snapshot || snapshot.status !== "ready" || snapshotMetadata(snapshot).source !== source) return undefined;
+  if (snapshot.expiresAt && Date.parse(snapshot.expiresAt) <= now) return undefined;
+  return snapshot;
+}

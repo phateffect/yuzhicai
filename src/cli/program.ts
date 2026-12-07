@@ -165,9 +165,10 @@ export async function runCli(
     .option("--backend <backend>", "backend ID")
     .option("--network <profile>", "network profile")
     .option("--fail-if-missing", "do not prepare a missing snapshot")
+    .option("--no-pty", "run without a pseudo-terminal")
     .option("--detach", "deliver a sandbox that survives this process")
     .addHelpText("after", "\nExamples:\n  yzc run kt-mixer -- bash\n  yzc run kt-mixer --ref feature/foo -- ./gradlew check\n  yzc run kt-mixer --detach --json")
-    .action(async (project: string, argv: string[], commandOptions: { ref?: string; backend?: string; network?: string; failIfMissing?: boolean; detach?: boolean }) => {
+    .action(async (project: string, argv: string[], commandOptions: { ref?: string; backend?: string; network?: string; failIfMissing?: boolean; detach?: boolean; pty?: boolean }) => {
       const current = await getRuntime(program.opts());
       const launchOptions = {
         project,
@@ -186,12 +187,12 @@ export async function runCli(
       if (program.opts<GlobalOptions>().json) throw new YuzhicaiError("JSON output is only available for detached run", 2, "Remove --json to preserve the command's stdout and stderr.");
       output.info(`running ${project}`);
       const interactive = Boolean(
-        (stdin as NodeJS.ReadStream).isTTY && (stdout as NodeJS.WriteStream).isTTY && (stderr as NodeJS.WriteStream).isTTY,
+        commandOptions.pty !== false && (stdin as NodeJS.ReadStream).isTTY && (stdout as NodeJS.WriteStream).isTTY && (stderr as NodeJS.WriteStream).isTTY,
       );
       const result = await current.core.run({
         ...launchOptions,
         command: argv,
-        stdin,
+        ...((interactive || !(stdin as NodeJS.ReadStream).isTTY) ? { stdin } : {}),
         stdout,
         stderr,
         ...(interactive ? { pty: true } : {}),
@@ -201,7 +202,7 @@ export async function runCli(
 
   program.command("backends").action(async () => {
     const current = await getRuntime(program.opts());
-    const registry = new BackendRegistry(current.config);
+    const registry = new BackendRegistry(current.config, current.paths.snapshotsDir);
     output.data(Object.entries(current.config.backends).map(([id, spec]) => ({
       id, ...spec, capabilities: registry.get(id).capabilities(),
     })));
@@ -220,7 +221,7 @@ export async function runCli(
 
   program.command("doctor").action(async () => {
     const current = await getRuntime(program.opts());
-    const registry = new BackendRegistry(current.config);
+    const registry = new BackendRegistry(current.config, current.paths.snapshotsDir);
     const checks = await runDoctor({
       config: current.config,
       db: current.db,

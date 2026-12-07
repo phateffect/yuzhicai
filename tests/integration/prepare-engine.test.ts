@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseConfig, type Config } from "../../src/config/schema.js";
 import { createDatabase, type AppDatabase } from "../../src/db/database.js";
-import { getSnapshotHead, insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
+import { getSnapshot, getSnapshotHead, insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
+import { acquireLease, listLeases, releaseLease } from "../../src/db/leases.js";
 import { listJobs } from "../../src/db/jobs.js";
 import { listManagedSandboxes } from "../../src/db/sandboxes.js";
 import { PrepareEngine } from "../../src/prepare/engine.js";
@@ -39,7 +40,6 @@ beforeEach(async () => {
     db,
     config,
     backend: () => backend,
-    snapshotsDir: join(directory, "snapshots"),
     jobsDir: join(directory, "jobs"),
     env: { GIT_TOKEN: "real-canary" },
   });
@@ -55,7 +55,7 @@ describe("PrepareEngine", () => {
     const descriptor = await engine.prepare("app", "local");
     expect(descriptor).toMatchObject({
       project: "app", backend: "local", driver: "gondolin", commit: "a82f9c1",
-      workspace: "/workspace/app", snapshotRef: join(directory, "snapshots", `${descriptor.id}.qcow2`),
+      workspace: "/workspace/app", snapshotRef: `fake-snapshot:${descriptor.id}`,
     });
     expect(getSnapshotHead(db, "app", "local")?.snapshotId).toBe(descriptor.id);
     expect(backend.operations[0]).toBe("create");
@@ -81,6 +81,32 @@ describe("PrepareEngine", () => {
       "restore", "snapshot", "destroy",
       "create", "snapshot", "destroy",
     ]);
+  });
+
+  it("persists the actual provider reference for subsequent restores", async () => {
+    backend.pendingSnapshotRef = (id) => `reserved:${id}`;
+    backend.snapshot = async () => ({ ref: "provider:checkpoint", expiresAt: "2099-01-01T00:00:00.000Z" });
+    const snapshot = await engine.prepare("app", "local");
+    expect(getSnapshot(db, snapshot.id)).toMatchObject({
+      providerSnapshotRef: "provider:checkpoint", expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+
+    backend.snapshot = async () => ({ ref: "provider:next-checkpoint" });
+    await engine.prepare("app", "local");
+    expect(backend.operations).toContain("restore:provider:checkpoint");
+  });
+
+  it("blocks publication when the prepare lease is taken over during snapshot creation", async () => {
+    const oldHead = await engine.prepare("app", "local");
+    backend.snapshot = async () => {
+      const lease = listLeases(db).find(({ resourceType }) => resourceType === "prepare")!;
+      releaseLease(db, lease);
+      expect(acquireLease(db, { ...lease, owner: "replacement" })).toBe(true);
+      return { ref: "provider:late-checkpoint" };
+    };
+    await expect(engine.prepare("app", "local")).rejects.toThrow(/lease/i);
+    expect(getSnapshotHead(db, "app", "local")?.snapshotId).toBe(oldHead.id);
+    expect(backend.deletedSnapshots).toContain("provider:late-checkpoint");
   });
 
   it("preserves the old head, cleans up and redacts logs on failure", async () => {
@@ -121,7 +147,7 @@ describe("PrepareEngine", () => {
     const first = engine.prepare("app", "local");
     while (!release) await new Promise((resolve) => setImmediate(resolve));
     const other = new PrepareEngine({
-      db, config, backend: () => backend, snapshotsDir: join(directory, "other-snapshots"),
+      db, config, backend: () => backend,
       jobsDir: join(directory, "other-jobs"), env: { GIT_TOKEN: "real-canary" },
     });
     await expect(other.prepare("app", "local")).rejects.toThrow(/already in progress/i);

@@ -6,7 +6,7 @@ import { resolvePaths } from "../../src/config/paths.js";
 import {
   parseConfig,
   projectIdFromRepository,
-  validateProjectTrust,
+  projectNetworkProfile,
   type Config,
   type ProjectSpec,
 } from "../../src/config/schema.js";
@@ -74,7 +74,7 @@ describe("parseConfig", () => {
     const config = parseConfig({
       backends: { local: { driver: "gondolin", template: "coding-base", vmm: "qemu" } },
     });
-    expect(config.backends.local?.vmm).toBe("qemu");
+    expect(config.backends.local).toMatchObject({ vmm: "qemu" });
   });
 
   it.each([
@@ -107,7 +107,7 @@ describe("parseConfig", () => {
   it("requires explicit trust for profiles containing credentials", () => {
     const config = configWithPrivateProfile();
     config.projects.app!.trusted = false;
-    expect(() => validateProjectTrust(config, "app")).toThrow(/trusted/i);
+    expect(() => projectNetworkProfile(config, "app")).toThrow(/trusted/i);
     expect(() => parseConfig({
       backends: { local: { driver: "gondolin", template: "coding-base" } },
       "network-profiles": config["network-profiles"],

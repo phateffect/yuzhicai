@@ -1,4 +1,17 @@
 import type { NetworkProfile } from "../config/schema.js";
+import { resolveSecret, type SecretEnvironment } from "./secrets.js";
+
+export function resolveNetworkProfile(profile: NetworkProfile, env?: SecretEnvironment): NetworkProfile {
+  const headers = Object.fromEntries(Object.entries(profile.headers).map(([host, headers]) => [
+    host,
+    Object.fromEntries(Object.entries(headers).map(([header, reference]) => [header, resolveSecret(reference, env)])),
+  ]));
+  return { ...profile, headers };
+}
+
+export function networkSecretValues(profile: NetworkProfile): string[] {
+  return Object.values(profile.headers).flatMap((headers) => Object.values(headers));
+}
 
 export function requestHost(request: Request): string {
   return new URL(request.url).hostname.toLowerCase();

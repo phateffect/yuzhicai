@@ -8,7 +8,6 @@ import {
 } from "@earendil-works/gondolin";
 import type { NetworkProfile } from "../../config/schema.js";
 import { isDestinationAllowed, isPathAllowed, requestHost } from "../../network/profiles.js";
-import { resolveSecret, type SecretEnvironment } from "../../network/secrets.js";
 
 export interface CompiledNetworkProfile {
   httpHooks: HttpHooks;
@@ -21,7 +20,6 @@ export interface CompiledNetworkProfile {
 
 export function compileNetworkProfile(
   profile: NetworkProfile,
-  env: SecretEnvironment = process.env,
 ): CompiledNetworkProfile {
   const secrets: Record<string, SecretDefinition> = {};
   const placeholders = new Map<string, string>();
@@ -29,10 +27,9 @@ export function compileNetworkProfile(
   let index = 0;
 
   for (const [host, headers] of Object.entries(profile.headers)) {
-    for (const [header, reference] of Object.entries(headers)) {
+    for (const [header, value] of Object.entries(headers)) {
       const name = `YZC_HEADER_${index++}`;
       const placeholder = `YZC_${randomBytes(24).toString("base64url")}`;
-      const value = resolveSecret(reference, env);
       secrets[name] = { hosts: [host], value, placeholder };
       placeholders.set(`${host}\0${header}`, placeholder);
       secretValues.push(value);

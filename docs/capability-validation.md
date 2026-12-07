@@ -37,6 +37,10 @@
 
 PASS means a real Gondolin execution, not an SDK double. Unit tests and fake-backend integration tests are not counted as Provider evidence.
 
+## Snapshot lifecycle recheck
+
+On 2026-12-07, the focused QEMU provider contract passed on macOS arm64 with Node 24.15.0 and Gondolin 0.14.0. It covered create, checkpoint, concurrent restore, credential rotation and cleanup with the revised adapter boundary. The krun and extended end-to-end contracts were outside this run. Local integration tests separately covered effective profile trust, snapshot source compatibility, lease ownership at publication and GC deletion claims.
+
 ## Commands and outcomes
 
 Real QEMU contract:
@@ -59,7 +63,7 @@ NODE_USE_ENV_PROXY=1 \
 HTTPS_PROXY=http://192.168.31.101:2080 \
 GIT_READONLY_AUTH=dummy-readonly \
 NEXUS_READONLY_AUTH=dummy-readonly \
-node dist/cli/main.js doctor --config examples/config.toml --state .yzc/doctor --json
+node dist/cli/main.js doctor --config examples/gondolin.toml --state .yzc/doctor --json
 ```
 
 Outcome: Node, QEMU, template, capabilities, secret references and expiration checks passed. Detached delivery remained a warning; foreground run and in-process launch do not require independent lifetime. Dummy values were non-secret test fixtures, and the generated state directory was removed.
@@ -112,3 +116,13 @@ The revised mandatory Gondolin/QEMU consumption acceptance passes: foreground co
 
 1. Run the krun matrix on a host with read/write `/dev/kvm`.
 2. Detached delivery remains unsupported on Gondolin. Only enable `yzc run --detach` if a future provider-supported lifecycle proves creator independence, external access, persistent authentication and consumer lifecycle management; do not add a daemon or supervisor.
+
+
+## Aliyun E2B
+
+The SDK integration uses pinned E2B 2.50.0 and accepts Aliyun regional endpoints. Unit tests exercise the adapter and opaque snapshot references. The real contract is pending a Snapshot-enabled Team and a template with Git and mise. It creates billable sandbox resources and cleans them up.
+
+```bash
+# Supply E2B_API_KEY, E2B_API_URL, E2B_DOMAIN and YZC_ALIYUN_TEMPLATE.
+YZC_RUN_ALIYUN_CONTRACT=1 mise exec -- pnpm exec vitest run tests/contract/aliyun-e2b.test.ts
+```

@@ -28,7 +28,7 @@ const defaultsSchema = z.strictObject({
   concurrency: z.number().int().positive().default(4),
 }).default({ retention: 3, concurrency: 4 });
 
-const backendSchema = z.strictObject({
+const gondolinBackendSchema = z.strictObject({
   driver: z.literal("gondolin"),
   template: z.string().min(1),
   concurrency: z.number().int().positive().default(3),
@@ -38,6 +38,17 @@ const backendSchema = z.strictObject({
   rootfsSize: z.union([z.string().min(1), z.number().positive()]).optional(),
   startTimeoutMs: z.number().int().positive().optional(),
 });
+
+const aliyunBackendSchema = z.strictObject({
+  driver: z.literal("e2b"),
+  provider: z.literal("aliyun"),
+  template: z.string().min(1),
+  concurrency: z.number().int().positive().default(3),
+  apiKey: secretReferenceSchema.default("env:E2B_API_KEY"),
+  timeoutMs: z.number().int().positive().default(30 * 60_000),
+});
+
+const backendSchema = z.discriminatedUnion("driver", [gondolinBackendSchema, aliyunBackendSchema]);
 
 const networkProfileSchema = z.strictObject({
   allowed: z.array(hostSchema).optional(),
@@ -69,23 +80,22 @@ const configSchema = z.strictObject({
 export type Config = z.output<typeof configSchema>;
 export type ProjectSpec = z.output<typeof projectSchema>;
 export type BackendSpec = z.output<typeof backendSchema>;
+export type GondolinBackendSpec = z.output<typeof gondolinBackendSchema>;
+export type AliyunBackendSpec = z.output<typeof aliyunBackendSchema>;
 export type NetworkProfile = z.output<typeof networkProfileSchema>;
 
-function profileForProject(config: Config, project: ProjectSpec) {
-  const name = project.network ?? config.defaults.network;
-  return name ? config["network-profiles"][name] : undefined;
-}
+const publicProfile: NetworkProfile = { denied: [], headers: {}, paths: {} };
 
-function profileHasSecrets(profile: NetworkProfile | undefined): boolean {
-  return Boolean(profile && Object.values(profile.headers).some((headers) => Object.keys(headers).length > 0));
-}
-
-export function validateProjectTrust(config: Config, projectId: string): void {
+export function projectNetworkProfile(config: Config, projectId: string, override?: string): NetworkProfile {
   const project = config.projects[projectId];
   if (!project) throw new Error(`Unknown project: ${projectId}`);
-  if (profileHasSecrets(profileForProject(config, project)) && !project.trusted) {
+  const name = override ?? project.network ?? config.defaults.network;
+  const profile = name === undefined ? publicProfile : config["network-profiles"][name];
+  if (!profile) throw new Error(`Project ${projectId} references unknown network profile: ${name}`);
+  if (!project.trusted && Object.values(profile.headers).some((headers) => Object.keys(headers).length > 0)) {
     throw new Error(`Project ${projectId} must be explicitly trusted to use a credentialed network profile`);
   }
+  return profile;
 }
 
 export function parseConfig(input: unknown): Config {
@@ -96,11 +106,7 @@ export function parseConfig(input: unknown): Config {
     for (const backend of project.backends) {
       if (!config.backends[backend]) throw new Error(`Project ${id} references unknown backend: ${backend}`);
     }
-    const network = project.network ?? config.defaults.network;
-    if (network && !config["network-profiles"][network]) {
-      throw new Error(`Project ${id} references unknown network profile: ${network}`);
-    }
-    validateProjectTrust(config, id);
+    projectNetworkProfile(config, id);
   }
   if (config.defaults.backend && !config.backends[config.defaults.backend]) {
     throw new Error(`Defaults reference unknown backend: ${config.defaults.backend}`);

@@ -1,5 +1,6 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, ne } from "drizzle-orm";
 import type { AppDatabase } from "./database.js";
+import { acquireLease, hasActiveLease, type LeaseInput } from "./leases.js";
 import { snapshotHeads, snapshots } from "./schema.js";
 
 export type Snapshot = typeof snapshots.$inferSelect;
@@ -31,11 +32,16 @@ export function getSnapshotHead(db: AppDatabase, projectId: string, backendId: s
   return db.select().from(snapshotHeads).where(and(eq(snapshotHeads.projectId, projectId), eq(snapshotHeads.backendId, backendId))).get();
 }
 
-export function publishSnapshot(db: AppDatabase, id: string): void {
+export function publishSnapshot(db: AppDatabase, id: string, lease?: LeaseInput): void {
   db.$client.transaction(() => {
     const target = getSnapshot(db, id);
     if (!target) throw new Error(`Snapshot not found: ${id}`);
     const pair = { projectId: target.projectId, backendId: target.backendId };
+    if (lease && (lease.resourceType !== "prepare"
+      || lease.resourceRef !== `${pair.projectId}:${pair.backendId}`
+      || !hasActiveLease(db, lease))) {
+      throw new Error("Prepare lease lost before publication");
+    }
     const head = getSnapshotHead(db, pair.projectId, pair.backendId);
     if (head?.snapshotId === id) return;
     if (target.status !== "pending") throw new Error(`Snapshot must be pending before publication: ${id}`);
@@ -54,8 +60,26 @@ export function publishSnapshot(db: AppDatabase, id: string): void {
   }).immediate();
 }
 
-export function updateSnapshotStatus(db: AppDatabase, id: string, status: "pending" | "ready" | "failed"): void {
-  db.update(snapshots).set({ status }).where(eq(snapshots.id, id)).run();
+export function updatePendingSnapshot(
+  db: AppDatabase,
+  id: string,
+  update: Partial<Pick<SnapshotInput, "providerSnapshotRef" | "expiresAt" | "status">>,
+): boolean {
+  return db.update(snapshots).set(update).where(and(eq(snapshots.id, id), eq(snapshots.status, "pending"))).run().changes > 0;
+}
+
+export function acquireSnapshotRestore(db: AppDatabase, lease: LeaseInput): boolean {
+  return db.$client.transaction(() => {
+    const snapshot = getSnapshot(db, lease.resourceRef);
+    if (!snapshot || snapshot.status !== "ready" || (snapshot.expiresAt && Date.parse(snapshot.expiresAt) <= Date.now())) {
+      return false;
+    }
+    return acquireLease(db, lease);
+  }).immediate();
+}
+
+export function markSnapshotDeleting(db: AppDatabase, id: string): void {
+  db.update(snapshots).set({ status: "deleting" }).where(eq(snapshots.id, id)).run();
 }
 
 export function deleteSnapshot(db: AppDatabase, id: string): void {
@@ -64,8 +88,11 @@ export function deleteSnapshot(db: AppDatabase, id: string): void {
 }
 
 export function pinSnapshot(db: AppDatabase, id: string, pinnedAt = new Date().toISOString()): void {
-  const result = db.update(snapshots).set({ pinnedAt }).where(eq(snapshots.id, id)).run();
-  if (result.changes === 0) throw new Error(`Snapshot not found: ${id}`);
+  const result = db.update(snapshots).set({ pinnedAt }).where(and(eq(snapshots.id, id), ne(snapshots.status, "deleting"))).run();
+  if (result.changes === 0) {
+    if (!getSnapshot(db, id)) throw new Error(`Snapshot not found: ${id}`);
+    throw new Error(`Snapshot unavailable for pinning: ${id}`);
+  }
 }
 
 export function unpinSnapshot(db: AppDatabase, id: string): void {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { GondolinDriver } from "../../src/backends/gondolin/driver.js";
-import { compileNetworkProfile } from "../../src/backends/gondolin/network.js";
+import { resolveNetworkProfile } from "../../src/network/profiles.js";
 import { createGitHttpsFixture } from "./helpers/git-https-server.js";
 
 const enabled = process.env.YZC_RUN_GONDOLIN_CONTRACT === "1";
@@ -12,11 +12,11 @@ describe.skipIf(!enabled)("private package registry contracts", () => {
     const template = process.env.YZC_GONDOLIN_TEMPLATE ?? "yuzhicai-coding-base:test";
     const driver = new GondolinDriver({
       driver: "gondolin", template, concurrency: 1, vmm: "qemu", memory: "2G", cpus: 2, rootfsSize: "4G",
-    });
+    }, fixture.directory);
     let sandbox: { id: string } | undefined;
     try {
       sandbox = await driver.create(template, {
-        network: compileNetworkProfile({
+        network: resolveNetworkProfile({
           allowed: [fixture.host], allowedInternal: [fixture.host], denied: [],
           headers: { [fixture.host]: { Authorization: "env:GIT_READONLY_AUTH" } }, paths: {},
         }, { GIT_READONLY_AUTH: fixture.authorization }),

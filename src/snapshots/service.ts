@@ -1,30 +1,29 @@
-import { readdir, rm, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import type { Backend } from "../backends/types.js";
 import type { Config } from "../config/schema.js";
 import type { SnapshotDescriptor } from "../core/descriptors.js";
 import { YuzhicaiError } from "../core/errors.js";
 import type { AppDatabase } from "../db/database.js";
-import { listLeases } from "../db/leases.js";
+import { acquireLease, createLease, keepLeaseAlive, listLeases, releaseLease, type LeaseInput } from "../db/leases.js";
 import { listManagedSandboxes } from "../db/sandboxes.js";
 import {
   deleteSnapshot,
   getSnapshot,
-  getSnapshotHead,
   listAllSnapshots,
   listSnapshotHeads,
   listSnapshots,
   pinSnapshot,
   unpinSnapshot,
+  markSnapshotDeleting,
   type Snapshot,
 } from "../db/snapshots.js";
 import { safeErrorMessage } from "../network/secrets.js";
+import { reusableHead, snapshotMetadata, snapshotSource } from "./source.js";
 
 export interface SnapshotServiceOptions {
   db: AppDatabase;
   config: Config;
   backend: (id: string) => Backend;
-  snapshotsDir: string;
   now?: () => Date;
   graceMs?: number;
 }
@@ -52,9 +51,11 @@ export class SnapshotService {
   }
 
   resolve(projectId: string, backendId: string): SnapshotDescriptor {
-    const head = getSnapshotHead(this.options.db, projectId, backendId);
-    const snapshot = head ? getSnapshot(this.options.db, head.snapshotId) : undefined;
-    if (!snapshot || snapshot.status !== "ready" || this.#expired(snapshot)) {
+    const { config, db } = this.options;
+    const project = config.projects[projectId];
+    const backend = config.backends[backendId];
+    const snapshot = project && backend && reusableHead(db, projectId, backendId, snapshotSource(project, backend), this.#now().getTime());
+    if (!snapshot) {
       throw new YuzhicaiError(
         `No ready snapshot for ${projectId} on ${backendId}`,
         4,
@@ -80,66 +81,67 @@ export class SnapshotService {
     const retention = gcOptions.retention ?? this.options.config.defaults.retention;
     if (!Number.isInteger(retention) || retention < 0) throw new Error("Retention must be a non-negative integer");
     const snapshots = listAllSnapshots(this.options.db);
-    const heads = listSnapshotHeads(this.options.db);
-    const headIds = new Set(heads.map((head) => head.snapshotId));
     const now = this.#now().getTime();
-    const activeLeases = new Set(listLeases(this.options.db)
-      .filter((lease) => lease.resourceType === "restore" && (!lease.expiresAt || Date.parse(lease.expiresAt) > now))
-      .flatMap((lease) => [lease.resourceRef]));
-    const delivered = new Set(listManagedSandboxes(this.options.db, { status: "delivered" }).flatMap((sandbox) => {
-      try {
-        const metadata = JSON.parse(sandbox.metadata) as { snapshotId?: string; snapshotRef?: string };
-        return [metadata.snapshotId, metadata.snapshotRef].filter((value): value is string => Boolean(value));
-      } catch {
-        return [];
-      }
-    }));
+    const protections = this.#protections();
+    const retentionCounts = new Map<string, number>();
     const retentionIndexes = new Map<string, number>();
-    const pairs = new Set(snapshots.map((snapshot) => `${snapshot.projectId}\0${snapshot.backendId}`));
-    for (const pair of pairs) {
-      const [projectId, backendId] = pair.split("\0");
-      snapshots
-        .filter((snapshot) => snapshot.projectId === projectId && snapshot.backendId === backendId && snapshot.status === "ready")
-        .forEach((snapshot, index) => retentionIndexes.set(snapshot.id, index));
+    for (const snapshot of snapshots) {
+      if (snapshot.status !== "ready") continue;
+      const pair = JSON.stringify([snapshot.projectId, snapshot.backendId]);
+      const index = retentionCounts.get(pair) ?? 0;
+      retentionCounts.set(pair, index + 1);
+      retentionIndexes.set(snapshot.id, index);
     }
 
     const candidates: string[] = [];
     const skipped: Array<{ id: string; reason: string }> = [];
-    const byId = new Map(snapshots.map((snapshot) => [snapshot.id, snapshot]));
     for (const snapshot of [...snapshots].reverse()) {
       const expired = this.#expired(snapshot);
       const orphan = snapshot.status !== "ready" && Date.parse(snapshot.createdAt) + this.#graceMs <= now;
       const beyondRetention = snapshot.status === "ready" && (retentionIndexes.get(snapshot.id) ?? 0) >= retention;
-      if (!expired && !orphan && !beyondRetention) continue;
-      const protection = this.#protection(snapshot, headIds, activeLeases, delivered);
+      if (!expired && !orphan && !beyondRetention && snapshot.status !== "deleting") continue;
+      const protection = this.#protection(snapshot, protections);
       if (protection) skipped.push({ id: snapshot.id, reason: protection });
       else candidates.push(snapshot.id);
     }
 
-    const trackedRefs = new Set(snapshots.map((snapshot) => resolve(snapshot.providerSnapshotRef)));
-    try {
-      const entries = await readdir(this.options.snapshotsDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".qcow2")) continue;
-        const file = join(this.options.snapshotsDir, entry.name);
-        if (trackedRefs.has(resolve(file))) continue;
-        const info = await stat(file);
-        if (info.mtimeMs + this.#graceMs <= now) candidates.push(`file:${file}`);
+    const trackedRefs = new Set(snapshots.map((snapshot) => snapshot.providerSnapshotRef));
+    const orphanOwners = new Map<string, { ref: string; backend: Backend }>();
+    for (const backendId of Object.keys(this.options.config.backends)) {
+      const backend = this.options.backend(backendId);
+      if (!backend.listOrphanSnapshots) continue;
+      for (const ref of await backend.listOrphanSnapshots(trackedRefs, now - this.#graceMs)) {
+        orphanOwners.set(`file:${ref}`, { ref, backend });
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+    candidates.push(...orphanOwners.keys());
 
     const result: GCResult = { dryRun: Boolean(gcOptions.dryRun), candidates, deleted: [], skipped, errors: [] };
     if (result.dryRun) return result;
     for (const candidate of candidates) {
       try {
-        if (candidate.startsWith("file:")) {
-          await rm(candidate.slice(5), { force: true });
+        const orphan = orphanOwners.get(candidate);
+        if (orphan) {
+          if (listAllSnapshots(this.options.db).some((snapshot) => snapshot.providerSnapshotRef === orphan.ref)) {
+            result.skipped.push({ id: candidate, reason: "tracked snapshot" });
+            continue;
+          }
+          await orphan.backend.deleteSnapshot({ ref: orphan.ref });
         } else {
-          const snapshot = byId.get(candidate)!;
-          await this.options.backend(snapshot.backendId).deleteSnapshot({ ref: snapshot.providerSnapshotRef });
-          deleteSnapshot(this.options.db, candidate);
+          const lease = createLease("delete-snapshot", candidate, randomUUID());
+          const claim = this.#claimDeletion(candidate, lease);
+          if (!claim.snapshot) {
+            result.skipped.push({ id: candidate, reason: claim.reason });
+            continue;
+          }
+          const stopHeartbeat = keepLeaseAlive(this.options.db, lease);
+          try {
+            await this.options.backend(claim.snapshot.backendId).deleteSnapshot({ ref: claim.snapshot.providerSnapshotRef });
+            deleteSnapshot(this.options.db, candidate);
+          } finally {
+            stopHeartbeat();
+            releaseLease(this.options.db, lease);
+          }
         }
         result.deleted.push(candidate);
       } catch (error) {
@@ -147,6 +149,39 @@ export class SnapshotService {
       }
     }
     return result;
+  }
+
+  #claimDeletion(id: string, lease: LeaseInput): { snapshot: Snapshot; reason?: never } | { snapshot?: never; reason: string } {
+    const { db } = this.options;
+    return db.$client.transaction(() => {
+      const snapshot = getSnapshot(db, id);
+      if (!snapshot) return { reason: "snapshot already removed" };
+      const protection = this.#protection(snapshot, this.#protections());
+      if (protection) return { reason: protection };
+      if (!acquireLease(db, lease)) return { reason: "deletion in progress" };
+      markSnapshotDeleting(db, id);
+      return { snapshot };
+    }).immediate();
+  }
+
+  #protections() {
+    const { db } = this.options;
+    const now = this.#now().getTime();
+    const leases = listLeases(db).filter((lease) => !lease.expiresAt || Date.parse(lease.expiresAt) > now);
+    return {
+      heads: new Set(listSnapshotHeads(db).map((head) => head.snapshotId)),
+      restores: new Set(leases.filter(({ resourceType }) => resourceType === "restore" || resourceType === "prepare-restore")
+        .map(({ resourceRef }) => resourceRef)),
+      prepares: new Set(leases.filter(({ resourceType }) => resourceType === "prepare").map(({ owner }) => owner)),
+      delivered: new Set(listManagedSandboxes(db, { status: "delivered" }).flatMap((sandbox) => {
+        try {
+          const { snapshotId, snapshotRef } = JSON.parse(sandbox.metadata) as { snapshotId?: string; snapshotRef?: string };
+          return [snapshotId, snapshotRef].filter((value): value is string => Boolean(value));
+        } catch {
+          return [];
+        }
+      })),
+    };
   }
 
   #descriptor(snapshot: Snapshot): SnapshotDescriptor {
@@ -160,7 +195,7 @@ export class SnapshotService {
       driver: backend.driver,
       snapshotRef: snapshot.providerSnapshotRef,
       commit: snapshot.gitCommit,
-      workspace: project.workspace!,
+      workspace: snapshotMetadata(snapshot).workspace ?? project.workspace!,
       preparedAt: snapshot.createdAt,
       expiresAt: snapshot.expiresAt,
     };
@@ -170,11 +205,16 @@ export class SnapshotService {
     return Boolean(snapshot.expiresAt && Date.parse(snapshot.expiresAt) <= this.#now().getTime());
   }
 
-  #protection(snapshot: Snapshot, heads: Set<string>, leases: Set<string>, delivered: Set<string>): string | undefined {
+  #protection(
+    snapshot: Snapshot,
+    { heads, restores, prepares, delivered }: { heads: Set<string>; restores: Set<string>; prepares: Set<string>; delivered: Set<string> },
+  ): string | undefined {
     if (heads.has(snapshot.id)) return "latest head";
     if (snapshot.pinnedAt) return "pinned";
-    if (leases.has(snapshot.id) || leases.has(snapshot.providerSnapshotRef)) return "active lease";
+    if (restores.has(snapshot.id) || restores.has(snapshot.providerSnapshotRef)) return "active lease";
     if (delivered.has(snapshot.id) || delivered.has(snapshot.providerSnapshotRef)) return "delivered sandbox";
+    const prepareJob = snapshotMetadata(snapshot).prepareJobId;
+    if (snapshot.status !== "ready" && prepareJob && prepares.has(prepareJob)) return "active prepare";
     return undefined;
   }
 }

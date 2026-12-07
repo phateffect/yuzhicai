@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { NetworkProfile } from "../../src/config/schema.js";
 import { redact, resolveSecret, safeErrorMessage } from "../../src/network/secrets.js";
-import { compileNetworkProfile } from "../../src/backends/gondolin/network.js";
+import { resolveNetworkProfile } from "../../src/network/profiles.js";
+import { compileNetworkProfile as compileGondolinNetwork } from "../../src/backends/gondolin/network.js";
+
+function compileNetworkProfile(profile: NetworkProfile, env: Record<string, string>) {
+  return compileGondolinNetwork(resolveNetworkProfile(profile, env));
+}
 
 function profile(overrides: Partial<NetworkProfile> = {}): NetworkProfile {
   return {

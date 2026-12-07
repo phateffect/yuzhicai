@@ -2,7 +2,7 @@
 
 > No cooking. Just coding. 拒绝现炒，开箱即码。
 
-A mise-native development environment snapshot manager. yuzhicai prepares a Git project with `mise install` and `mise run prepare`, saves the result as a native Gondolin checkpoint, and restores independent development environments.
+A mise-native development environment snapshot manager. yuzhicai prepares a Git project with `mise install` and `mise run prepare`, saves the result as a native backend snapshot, and restores independent development environments.
 
 ## Status
 
@@ -10,13 +10,12 @@ The standalone P1–P2 implementation is present: project/config management, QEM
 
 The real QEMU provider, authenticated HTTPS project, and private Maven/npm/PyPI contracts pass. krun requires a host with read/write `/dev/kvm` and is not verified on the current host. External-client reconnection works while the creator is alive, but the direct Gondolin SDK VM stops when its creator exits. Foreground `yzc run` and in-process `launch` support this Embedded lifecycle; `yzc run --detach` fails closed rather than returning an unusable descriptor. See [capability validation](docs/capability-validation.md).
 
-P3/P4 features—cloud drivers, HTTP Server Mode, access control, scheduler and client SDK—are not included.
+Aliyun E2B is the first cloud adapter. Its public-profile path supports prepare, snapshot restore, foreground commands and GC. The live Aliyun contract is opt-in and remains unverified. HTTP Server Mode and scheduling are outside this implementation.
 
 ## Requirements
 
-- Linux with QEMU, or read/write `/dev/kvm` for krun.
-- mise.
-- A Gondolin guest image containing Git, mise, CA certificates and a shell.
+- An Aliyun E2B Team and a second-generation template with Snapshot enabled, or a Gondolin host with QEMU or krun.
+- A guest template with Git, mise, CA certificates and a shell.
 - Node.js 24 and pnpm, installed through mise.
 
 ## Install and build
@@ -38,34 +37,17 @@ Defaults follow the XDG Base Directory specification:
 - Config: `~/.config/yuzhicai/config.toml`.
 - State: `~/.local/share/yuzhicai/`.
 
-Override them with `--config` and `--state`. Start from `examples/config.toml`, which selects QEMU; set `vmm = "krun"` on a supported host.
+Override them with `--config` and `--state`. Start from [examples/config.toml](examples/config.toml) for Aliyun. Set the Team template name and a workspace writable by the template user. For a local VM, use [examples/gondolin.toml](examples/gondolin.toml) and select krun explicitly where supported.
 
-```toml
-[defaults]
-backend = "local"
-network = "public"
-retention = 3
-concurrency = 4
+Set `E2B_API_KEY`, `E2B_API_URL` and `E2B_DOMAIN` from the Aliyun Team configuration. For example, the Agent Sandbox endpoint pair for Beijing is `https://api.cn-beijing.sandbox.aliyuncs.com` and `cn-beijing.sandbox.aliyuncs.com`. The adapter also accepts the documented FC endpoint suffix `.e2b.fc.aliyuncs.com`. Use a separate backend ID and state for another Team or region. [Aliyun SDK configuration](https://help.aliyun.com/zh/agent-sandbox/e2b-sdk-integration-parameter-description)
 
-[backends.local]
-driver = "gondolin"
-template = "alpine-base:latest"
-vmm = "qemu"
-concurrency = 3
-memory = "2G"
-cpus = 2
-rootfsSize = "8G"
-
-[network-profiles.public]
-
-[projects.mise]
-repository = "https://github.com/jdx/mise.git"
-branch = "main"
-backends = ["local"]
-network = "public"
-enabled = true
-trusted = false
+```bash
+node dist/cli/main.js --config examples/config.toml doctor
+node dist/cli/main.js --config examples/config.toml prepare mise
+node dist/cli/main.js --config examples/config.toml run mise --no-pty -- git status
 ```
+
+The Aliyun adapter requires an empty public network profile. Private-resource profiles, host/path rules, PTY, detached delivery and in-process SDK handles are unavailable through this adapter. Snapshot expiry is recorded conservatively using the documented seven-day default. [Aliyun Snapshot documentation](https://help.aliyun.com/zh/agent-sandbox/snapshots)
 
 Every project must provide non-interactive, idempotent commands:
 
@@ -74,9 +56,9 @@ mise install
 mise run prepare
 ```
 
-yuzhicai does not infer languages or package managers. The project owns those tasks. The driver sets `tmpfs: {}` by default so normal scratch paths are captured by disk checkpoints; project state in external VFS mounts is not captured.
+yuzhicai does not infer languages or package managers. The project owns those tasks. The Gondolin driver sets `tmpfs: {}` by default so normal scratch paths are captured by disk checkpoints; project state in external VFS mounts is not captured.
 
-## Private resources
+## Private resources on Gondolin
 
 Use read-only, least-privilege credentials. Real values are resolved only from host environment variables and replaced by the Gondolin host-side egress layer:
 
@@ -226,8 +208,10 @@ Replace `-t "qemu:"` with `-t "krun:"` on a host with read/write `/dev/kvm`. Do 
 
 - Only complete prepares can publish a snapshot; failed or older results cannot replace a newer head.
 - TOML is the declarative source of truth. SQLite stores runtime metadata only.
-- SQLite transactions and leases coordinate independent CLI processes.
-- GC respects the latest head, pins, active restore leases and delivered sandboxes.
+- SQLite transactions and renewable leases coordinate independent CLI processes. Publication verifies the prepare lease inside the transaction.
+- GC claims snapshots in SQLite after rechecking heads, pins, live leases and delivered sandboxes. A claimed snapshot is unavailable for pinning or restore, and a later GC can retry failed deletion.
+- Prepare, resolve and run reuse snapshots whose recorded source matches the current project and backend configuration. Snapshots created before source tracking was added remain listed and pinnable. Run `yzc prepare <project>` once to replace an older head.
+- Project trust applies to the effective network profile, including a run-time `--network` override.
 - Snapshot files are sensitive artifacts even when the runtime network profile is public.
 - No Git push, SSH private keys, plaintext guest tokens, TLS-verification bypass, Shogun dependency or resident server is used.
 

@@ -2,23 +2,22 @@ import { randomUUID } from "node:crypto";
 import PQueue from "p-queue";
 import type { Backend, Command, SandboxRef } from "../backends/types.js";
 import { BackendRegistry } from "../backends/registry.js";
-import { compileNetworkProfile, type CompiledNetworkProfile } from "../backends/gondolin/network.js";
-import type { Config, NetworkProfile, ProjectSpec } from "../config/schema.js";
+import { projectNetworkProfile, type Config, type ProjectSpec } from "../config/schema.js";
 import type { ConfigStore } from "../config/store.js";
 import type { AppDatabase } from "../db/database.js";
 import { createJob, updateJob } from "../db/jobs.js";
-import { acquireLease, releaseLease, renewLease, type LeaseInput } from "../db/leases.js";
+import { createLease, hasActiveLease, keepLeaseAlive, releaseLease, renewLease, type LeaseInput } from "../db/leases.js";
+import { acquireSnapshotRestore } from "../db/snapshots.js";
 import { registerManagedSandbox, updateManagedSandbox } from "../db/sandboxes.js";
 import { JobLogger } from "../jobs/logger.js";
+import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.js";
 import { safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 import { PrepareEngine, type PrepareOptions } from "../prepare/engine.js";
-import { checkoutCommand, fetchCommand, miseCommands, resetCommand } from "../prepare/commands.js";
+import { workspaceCommands } from "../prepare/commands.js";
 import { SnapshotService, type GCOptions, type GCResult } from "../snapshots/service.js";
 import type { SandboxDescriptor, SnapshotDescriptor } from "./descriptors.js";
 import { ProviderError, UnsupportedCapabilityError, YuzhicaiError } from "./errors.js";
 import { recoverResources, type RecoveryResult } from "./recovery.js";
-
-const publicProfile: NetworkProfile = { denied: [], headers: {}, paths: {} };
 
 export interface YuzhicaiOptions {
   db: AppDatabase;
@@ -68,6 +67,7 @@ interface PreparedEnvironment {
   jobId: string;
   managedId: string;
   lease: LeaseInput;
+  releaseRestore: () => void;
   logger: JobLogger;
   secretValues: string[];
 }
@@ -80,7 +80,7 @@ export class Yuzhicai {
     if (options.backend) {
       this.#backend = options.backend;
     } else {
-      const registry = new BackendRegistry(options.config);
+      const registry = new BackendRegistry(options.config, options.snapshotsDir, options.env);
       this.#backend = (id) => registry.get(id);
     }
   }
@@ -111,7 +111,6 @@ export class Yuzhicai {
       db: this.options.db,
       config: this.options.config,
       backend: this.#backend,
-      snapshotsDir: this.options.snapshotsDir,
       jobsDir: this.options.jobsDir,
       ...(this.options.env ? { env: this.options.env } : {}),
       ...(this.options.signal ? { signal: this.options.signal } : {}),
@@ -159,8 +158,10 @@ export class Yuzhicai {
   }
 
   async launch<TNative = unknown>(options: LaunchOptions): Promise<EnvironmentHandle<TNative>> {
+    const backend = this.#backend(this.#backendId(this.#project(options.project), options.backend));
+    if (!backend.native) throw new UnsupportedCapabilityError("The selected backend does not expose an in-process native handle.");
     const environment = await this.#initialize(options);
-    const { backend, sandbox, descriptor, jobId, managedId, lease, secretValues } = environment;
+    const { sandbox, descriptor, jobId, managedId, secretValues } = environment;
     try {
       const native = backend.native(sandbox) as TNative;
       updateJob(this.options.db, jobId, {
@@ -185,7 +186,7 @@ export class Yuzhicai {
     } catch (error) {
       throw await this.#failInitialization(environment, error);
     } finally {
-      releaseLease(this.options.db, lease);
+      environment.releaseRestore();
     }
   }
 
@@ -229,7 +230,7 @@ export class Yuzhicai {
         });
         throw new ProviderError(safeErrorMessage(error, environment.secretValues), "The command finished but sandbox cleanup failed; inspect the provider resource.");
       } finally {
-        releaseLease(this.options.db, lease);
+        environment.releaseRestore();
       }
     }
   }
@@ -256,7 +257,7 @@ export class Yuzhicai {
       });
       return environment.descriptor;
     } finally {
-      releaseLease(this.options.db, environment.lease);
+      environment.releaseRestore();
     }
   }
 
@@ -267,6 +268,10 @@ export class Yuzhicai {
   async #initialize(options: LaunchOptions): Promise<PreparedEnvironment> {
     const project = this.#project(options.project);
     const backendId = this.#backendId(project, options.backend);
+    if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${options.project}`, 2, "Enable the project in config.toml.");
+    const profile = projectNetworkProfile(this.options.config, options.project, options.network);
+    const network = resolveNetworkProfile(profile, this.options.env);
+    const secretValues = networkSecretValues(network);
     const backend = this.#backend(backendId);
     let snapshot: SnapshotDescriptor;
     try {
@@ -277,39 +282,36 @@ export class Yuzhicai {
     }
 
     const jobId = randomUUID();
-    const lease = this.#lease("restore", snapshot.id, jobId);
-    if (!acquireLease(this.options.db, lease)) {
-      throw new YuzhicaiError(`Snapshot is actively being restored: ${snapshot.id}`, 4, "Wait for the active restore to finish or pin a different snapshot.");
+    const lease = createLease("restore", snapshot.id, jobId);
+    if (!acquireSnapshotRestore(this.options.db, lease)) {
+      throw new YuzhicaiError(`Snapshot is unavailable for restore: ${snapshot.id}`, 4, "Retry after any concurrent restore or deletion finishes.");
     }
-    const now = new Date().toISOString();
-    createJob(this.options.db, {
-      id: jobId, type: "run", projectId: options.project, backendId, status: "running", currentStep: "restore",
-      attempt: 1, createdAt: now, startedAt: now, finishedAt: null, error: null, result: null,
-    });
+    const stopHeartbeat = keepLeaseAlive(this.options.db, lease);
+    const releaseRestore = () => {
+      stopHeartbeat();
+      releaseLease(this.options.db, lease);
+    };
 
-    let network: CompiledNetworkProfile | undefined;
-    let logger: JobLogger | undefined;
     let sandbox: SandboxRef | undefined;
     let managedId: string | undefined;
     let initialized = false;
+    let jobCreated = false;
     try {
-      const profileName = options.network ?? project.network ?? this.options.config.defaults.network;
-      const profile = profileName ? this.options.config["network-profiles"][profileName]! : publicProfile;
-      network = compileNetworkProfile(profile, this.options.env);
-      logger = new JobLogger(this.options.jobsDir, jobId, network.secretValues);
+      const now = new Date().toISOString();
+      createJob(this.options.db, {
+        id: jobId, type: "run", projectId: options.project, backendId, status: "running", currentStep: "restore",
+        attempt: 1, createdAt: now, startedAt: now, finishedAt: null, error: null, result: null,
+      });
+      jobCreated = true;
+      const logger = new JobLogger(this.options.jobsDir, jobId, secretValues);
       sandbox = await backend.restore({ ref: snapshot.snapshotRef }, { network, sessionLabel: `yzc-run-${jobId}` });
-      managedId = randomUUID();
-      registerManagedSandbox(this.options.db, {
-        id: managedId, backendId, providerSandboxRef: sandbox.id, jobId, status: "preparing",
+      managedId = registerManagedSandbox(this.options.db, {
+        id: randomUUID(), backendId, providerSandboxRef: sandbox.id, jobId, status: "preparing",
         createdAt: new Date().toISOString(), expiresAt: null,
         metadata: JSON.stringify({ snapshotId: snapshot.id, snapshotRef: snapshot.snapshotRef }),
-      });
-      await this.#executeRun(backend, sandbox, { argv: fetchCommand(), cwd: project.workspace! }, jobId, lease, logger);
-      await this.#executeRun(backend, sandbox, {
-        argv: options.ref ? checkoutCommand(options.ref) : resetCommand(project), cwd: project.workspace!,
-      }, jobId, lease, logger);
-      for (const argv of miseCommands(project)) {
-        await this.#executeRun(backend, sandbox, { argv, cwd: project.workspace! }, jobId, lease, logger);
+      }).id;
+      for (const command of workspaceCommands(project, { clone: false, ...(options.ref ? { ref: options.ref } : {}) })) {
+        await this.#executeRun(backend, sandbox, command, jobId, lease, logger);
       }
       const commitResult = await this.#executeRun(backend, sandbox, {
         argv: ["git", "rev-parse", "HEAD"], cwd: project.workspace!,
@@ -319,20 +321,23 @@ export class Yuzhicai {
         sandboxId: sandbox.id, snapshotRef: snapshot.snapshotRef, workspace: project.workspace!,
         commit: commitResult.stdout.trim(), expiresAt: null,
       };
-      updateManagedSandbox(this.options.db, managedId, { status: "delivered" });
+      this.options.db.$client.transaction((id: string) => {
+        if (!hasActiveLease(this.options.db, lease)) throw new Error("Restore lease lost before delivery");
+        updateManagedSandbox(this.options.db, id, { status: "delivered" });
+      }).immediate(managedId);
       initialized = true;
       return {
-        backend, sandbox, descriptor, jobId, managedId, lease, logger, secretValues: network.secretValues,
+        backend, sandbox, descriptor, jobId, managedId, lease, releaseRestore, logger, secretValues,
       };
     } catch (error) {
-      const message = safeErrorMessage(error, network?.secretValues ?? []);
+      const message = safeErrorMessage(error, secretValues);
       if (sandbox) await backend.destroy(sandbox).catch(() => undefined);
       if (managedId) updateManagedSandbox(this.options.db, managedId, { status: "destroyed" });
-      updateJob(this.options.db, jobId, { status: "failed", finishedAt: new Date().toISOString(), error: message });
+      if (jobCreated) updateJob(this.options.db, jobId, { status: "failed", finishedAt: new Date().toISOString(), error: message });
       if (error instanceof YuzhicaiError) throw new YuzhicaiError(message, error.exitCode, error.fix);
       throw new ProviderError(message);
     } finally {
-      if (!initialized) releaseLease(this.options.db, lease);
+      if (!initialized) releaseRestore();
     }
   }
 
@@ -376,15 +381,7 @@ export class Yuzhicai {
       db: this.options.db,
       config: this.options.config,
       backend: this.#backend,
-      snapshotsDir: this.options.snapshotsDir,
     });
-  }
-
-  #lease(resourceType: string, resourceRef: string, owner: string): LeaseInput {
-    return {
-      resourceType, resourceRef, owner, createdAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
-    };
   }
 
   async #executeRun(backend: Backend, sandbox: SandboxRef, command: Command, jobId: string, lease: LeaseInput, logger: JobLogger) {
@@ -401,7 +398,7 @@ export class Yuzhicai {
     if (this.options.signal?.aborted) throw new YuzhicaiError("Run cancelled", 130, "Retry when ready.");
     const step = command.argv.join(" ");
     updateJob(this.options.db, jobId, { currentStep: step });
-    renewLease(this.options.db, { ...lease, expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() });
+    if (!renewLease(this.options.db, lease)) throw new Error("Restore lease lost");
     await logger.step(step);
     const result = await backend.exec(sandbox, {
       ...command,

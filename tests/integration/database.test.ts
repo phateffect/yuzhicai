@@ -1,11 +1,11 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type AppDatabase } from "../../src/db/database.js";
 import { getSnapshot, getSnapshotHead, insertSnapshot, listSnapshots, pinSnapshot, publishSnapshot, unpinSnapshot, type SnapshotInput } from "../../src/db/snapshots.js";
 import { createJob, getJob, listJobs, listUnfinishedJobs, updateJob } from "../../src/db/jobs.js";
-import { acquireLease, listLeases, releaseLease, renewLease } from "../../src/db/leases.js";
+import { acquireLease, createLease, hasActiveLease, keepLeaseAlive, listLeases, releaseLease, renewLease } from "../../src/db/leases.js";
 import { getManagedSandbox, listManagedSandboxes, registerManagedSandbox, updateManagedSandbox } from "../../src/db/sandboxes.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -96,10 +96,32 @@ describe("leases", () => {
     };
     expect(acquireLease(first, lease)).toBe(true);
     expect(acquireLease(second, { ...lease, owner: "job-2" })).toBe(false);
-    expect(renewLease(first, { ...lease, expiresAt: "2099-01-02T00:00:00.000Z" })).toBe(true);
+    expect(renewLease(first, lease)).toBe(true);
     expect(listLeases(second)).toHaveLength(1);
     expect(releaseLease(first, lease)).toBe(true);
     expect(acquireLease(second, { ...lease, owner: "job-2" })).toBe(true);
+  });
+
+  it("keeps a running operation leased and refuses to revive an expired lease", () => {
+    const db = track(createDatabase(":memory:"));
+    vi.useFakeTimers();
+    try {
+      const lease = createLease("prepare", "app:local", "job-1");
+      expect(acquireLease(db, lease)).toBe(true);
+      const stopHeartbeat = keepLeaseAlive(db, lease);
+      try {
+        vi.advanceTimersByTime(31 * 60_000);
+        expect(hasActiveLease(db, lease)).toBe(true);
+        expect(acquireLease(db, createLease("prepare", "app:local", "job-2"))).toBe(false);
+      } finally {
+        stopHeartbeat();
+      }
+      vi.advanceTimersByTime(31 * 60_000);
+      expect(renewLease(db, lease)).toBe(false);
+      expect(acquireLease(db, createLease("prepare", "app:local", "job-2"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reclaims an expired lease", () => {

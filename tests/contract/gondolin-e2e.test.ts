@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { GondolinDriver, type VmLike } from "../../src/backends/gondolin/driver.js";
-import { compileNetworkProfile } from "../../src/backends/gondolin/network.js";
+import { resolveNetworkProfile } from "../../src/network/profiles.js";
 import { resolvePaths } from "../../src/config/paths.js";
 import { ConfigStore } from "../../src/config/store.js";
 import { Yuzhicai } from "../../src/core/yuzhicai.js";
@@ -52,7 +52,7 @@ describe.skipIf(!enabled)("real yuzhicai QEMU end-to-end", () => {
     };
     const driver = new GondolinDriver({
       driver: "gondolin", template, concurrency: 1, vmm: "qemu", memory: "2G", cpus: 2, rootfsSize: "4G",
-    });
+    }, join(state, "snapshots"));
     let restored: { id: string } | undefined;
 
     try {
@@ -97,7 +97,7 @@ describe.skipIf(!enabled)("real yuzhicai QEMU end-to-end", () => {
       expect(fixture.requests.every((request) => request.authorization === fixture.authorization)).toBe(true);
 
       restored = await driver.restore({ ref: resolvedDescriptor.snapshotRef }, {
-        network: compileNetworkProfile({
+        network: resolveNetworkProfile({
           allowed: [fixture.host], allowedInternal: [fixture.host], denied: [],
           headers: { [fixture.host]: { Authorization: "env:GIT_READONLY_AUTH" } }, paths: {},
         }, env),

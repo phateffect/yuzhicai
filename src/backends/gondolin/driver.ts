@@ -1,4 +1,5 @@
-import { isAbsolute } from "node:path";
+import { dirname, resolve } from "node:path";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { accessSync, constants } from "node:fs";
 import { spawnSync } from "node:child_process";
 import {
@@ -11,7 +12,8 @@ import {
   type VMOptions,
   type VmCheckpointData,
 } from "@earendil-works/gondolin";
-import type { BackendSpec } from "../../config/schema.js";
+import type { GondolinBackendSpec } from "../../config/schema.js";
+import { compileNetworkProfile } from "./network.js";
 import { UnsupportedCapabilityError } from "../../core/errors.js";
 import type {
   Backend,
@@ -21,9 +23,16 @@ import type {
   ExecResult,
   SandboxOptions,
   SandboxRef,
-  SnapshotInfo,
   SnapshotRef,
 } from "../types.js";
+
+export interface SnapshotInfo {
+  ref: string;
+  createdAt: string;
+  guestAssetBuildId: string;
+  createdWithVmm?: string;
+  compatibleVmm?: string[];
+}
 
 export interface ExecProcessLike extends PromiseLike<Pick<GondolinExecResult, "exitCode" | "stdout" | "stderr">> {
   attach?(stdin: NodeJS.ReadStream, stdout: NodeJS.WriteStream, stderr?: NodeJS.WriteStream): void;
@@ -58,7 +67,11 @@ const defaultSdk: GondolinSdk = {
 export class GondolinDriver implements Backend {
   readonly #sandboxes = new Map<string, VmLike>();
 
-  constructor(private readonly config: BackendSpec, private readonly sdk: GondolinSdk = defaultSdk) {}
+  constructor(
+    private readonly config: GondolinBackendSpec,
+    private readonly snapshotsDir: string,
+    private readonly sdk: GondolinSdk = defaultSdk,
+  ) {}
 
   capabilities(): BackendCapabilities {
     return {
@@ -150,10 +163,16 @@ export class GondolinDriver implements Backend {
     return vm;
   }
 
-  async snapshot(sandbox: SandboxRef, destination: string): Promise<SnapshotRef> {
-    if (!isAbsolute(destination)) throw new Error(`Snapshot destination must be absolute: ${destination}`);
+  pendingSnapshotRef(id: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid snapshot ID");
+    return resolve(this.snapshotsDir, `${id}.qcow2`);
+  }
+
+  async snapshot(sandbox: SandboxRef, id: string): Promise<SnapshotRef> {
+    const destination = this.pendingSnapshotRef(id);
     const vm = this.#sandboxes.get(sandbox.id);
     if (!vm) throw new UnsupportedCapabilityError(`Sandbox ${sandbox.id} is not attached to this process`);
+    await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
     const checkpoint = await vm.checkpoint(destination);
     this.#sandboxes.delete(sandbox.id);
     return { ref: checkpoint.path };
@@ -173,11 +192,37 @@ export class GondolinDriver implements Backend {
   }
 
   async deleteSnapshot(snapshot: SnapshotRef): Promise<void> {
+    const ref = resolve(snapshot.ref);
+    if (dirname(ref) === resolve(this.snapshotsDir) && ref.endsWith(".qcow2")) {
+      // Interrupted checkpoints may lack the trailer required by the SDK loader.
+      await rm(ref, { force: true });
+      return;
+    }
     try {
       this.sdk.load(snapshot.ref).delete();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+  }
+
+  async listOrphanSnapshots(trackedRefs: ReadonlySet<string>, olderThan: number): Promise<string[]> {
+    const tracked = new Set([...trackedRefs].map((ref) => resolve(ref)));
+    const entries = await readdir(this.snapshotsDir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const orphans: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".qcow2")) continue;
+      const ref = resolve(this.snapshotsDir, entry.name);
+      if (tracked.has(ref)) continue;
+      const info = await stat(ref).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (info && info.mtimeMs <= olderThan) orphans.push(ref);
+    }
+    return orphans;
   }
 
   async describeSnapshot(snapshot: SnapshotRef): Promise<SnapshotInfo> {
@@ -203,12 +248,13 @@ export class GondolinDriver implements Backend {
   }
 
   #vmOptions(options: SandboxOptions, template?: string): VMOptions {
+    const network = compileNetworkProfile(options.network);
     const result: VMOptions = {
       memory: this.config.memory,
       cpus: this.config.cpus,
       tmpfs: {},
-      env: options.network.env,
-      httpHooks: options.network.httpHooks,
+      env: network.env,
+      httpHooks: network.httpHooks,
       sessionLabel: options.sessionLabel ?? "yuzhicai",
       debugLog: null,
       sandbox: {

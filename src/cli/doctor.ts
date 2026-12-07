@@ -31,20 +31,21 @@ export async function runDoctor(options: {
       const required = [
         capabilities.nativeSnapshot,
         capabilities.snapshotDeletion,
-        capabilities.nativeHttpEgressHeaderReplacement,
-        capabilities.hostNetworkPolicy,
+        ...(spec.driver === "gondolin" ? [capabilities.nativeHttpEgressHeaderReplacement, capabilities.hostNetworkPolicy] : []),
       ];
       checks.push({
         name: `backend.${id}.capabilities`,
         status: required.every(Boolean) ? "pass" : "fail",
-        message: required.every(Boolean) ? `${spec.driver}/${spec.vmm} required capabilities are present` : "Required backend capability is missing",
+        message: required.every(Boolean) ? `${spec.driver}/${spec.driver === "gondolin" ? spec.vmm : spec.provider} declares the required snapshot operations` : "Required backend capability is missing",
       });
       if (backend.doctor) checks.push(...await backend.doctor());
       if (capabilities.detachedSandbox !== true || capabilities.sandboxLifetimeIndependentOfClient !== true) {
         checks.push({
           name: `backend.${id}.detached-sandbox`,
           status: "warn",
-          message: "Detached run is unavailable; foreground run and in-process launch remain supported",
+          message: backend.native
+            ? "Detached run is unavailable; foreground run and in-process launch remain supported"
+            : "Detached run is unavailable; use foreground run",
         });
       }
     } catch (error) {

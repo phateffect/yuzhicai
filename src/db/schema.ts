@@ -9,7 +9,7 @@ export const snapshots = sqliteTable("snapshots", {
   gitCommit: text("git_commit").notNull(),
   createdAt: text("created_at").notNull(),
   expiresAt: text("expires_at"),
-  status: text("status", { enum: ["pending", "ready", "failed"] }).notNull().default("pending"),
+  status: text("status", { enum: ["pending", "ready", "failed", "deleting"] }).notNull().default("pending"),
   metadata: text("metadata").notNull().default("{}"),
   pinnedAt: text("pinned_at"),
 }, (table) => [

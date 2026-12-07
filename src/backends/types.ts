@@ -1,4 +1,4 @@
-import type { CompiledNetworkProfile } from "./gondolin/network.js";
+import type { NetworkProfile } from "../config/schema.js";
 
 export interface BackendCapabilities {
   nativeSnapshot: boolean;
@@ -17,7 +17,8 @@ export interface BackendCapabilities {
 }
 
 export interface SandboxOptions {
-  network: CompiledNetworkProfile;
+  /** Header values are resolved on the host and are only for provider egress. */
+  network: NetworkProfile;
   sessionLabel?: string;
 }
 
@@ -27,6 +28,10 @@ export interface SandboxRef {
 
 export interface SnapshotRef {
   ref: string;
+}
+
+export interface SavedSnapshot extends SnapshotRef {
+  expiresAt?: string | null;
 }
 
 export interface Command {
@@ -51,23 +56,16 @@ export interface ExecResult {
   stderr: string;
 }
 
-export interface SnapshotInfo {
-  ref: string;
-  createdAt: string;
-  guestAssetBuildId: string;
-  createdWithVmm?: string;
-  compatibleVmm?: string[];
-}
-
 export interface Backend {
   capabilities(): BackendCapabilities;
   doctor?(): Promise<BackendDoctorCheck[]>;
   create(template: string, options: SandboxOptions): Promise<SandboxRef>;
   restore(snapshot: SnapshotRef, options: SandboxOptions): Promise<SandboxRef>;
   exec(sandbox: SandboxRef, command: Command): Promise<ExecResult>;
-  native(sandbox: SandboxRef): unknown;
-  snapshot(sandbox: SandboxRef, destination: string): Promise<SnapshotRef>;
+  native?(sandbox: SandboxRef): unknown;
+  snapshot(sandbox: SandboxRef, id: string): Promise<SavedSnapshot>;
+  pendingSnapshotRef?(id: string): string;
+  listOrphanSnapshots?(trackedRefs: ReadonlySet<string>, olderThan: number): Promise<string[]>;
   destroy(sandbox: SandboxRef): Promise<void>;
   deleteSnapshot(snapshot: SnapshotRef): Promise<void>;
-  describeSnapshot(snapshot: SnapshotRef): Promise<SnapshotInfo>;
 }

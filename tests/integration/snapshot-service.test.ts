@@ -2,31 +2,34 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { parseConfig } from "../../src/config/schema.js";
+import { GondolinDriver } from "../../src/backends/gondolin/driver.js";
+import { parseConfig, type Config } from "../../src/config/schema.js";
 import { createDatabase, type AppDatabase } from "../../src/db/database.js";
 import { acquireLease } from "../../src/db/leases.js";
-import { getSnapshot, insertSnapshot, publishSnapshot, type SnapshotInput } from "../../src/db/snapshots.js";
+import { acquireSnapshotRestore, getSnapshot, insertSnapshot, publishSnapshot, type SnapshotInput } from "../../src/db/snapshots.js";
 import { registerManagedSandbox } from "../../src/db/sandboxes.js";
 import { SnapshotService } from "../../src/snapshots/service.js";
+import { snapshotSource } from "../../src/snapshots/source.js";
 import { FakeBackend } from "../helpers/fake-backend.js";
 
 let directory: string;
 let db: AppDatabase;
 let backend: FakeBackend;
 let service: SnapshotService;
+let config: Config;
 
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "yzc-snapshots-"));
   await mkdir(join(directory, "native"), { recursive: true });
   db = createDatabase(":memory:");
   backend = new FakeBackend();
-  const config = parseConfig({
+  config = parseConfig({
     defaults: { backend: "local", retention: 3 },
     backends: { local: { driver: "gondolin", template: "coding-base" } },
     projects: { app: { repository: "https://example.test/app.git", backends: ["local"] } },
   });
   service = new SnapshotService({
-    db, config, backend: () => backend, snapshotsDir: join(directory, "native"),
+    db, config, backend: () => backend,
     now: () => new Date("2026-12-05T00:00:00.000Z"), graceMs: 60_000,
   });
 });
@@ -41,7 +44,7 @@ function snapshot(id: string, hour: number, overrides: Partial<SnapshotInput> = 
     id, projectId: "app", backendId: "local", providerSnapshotRef: join(directory, "native", `${id}.qcow2`),
     templateRef: "coding-base", gitCommit: `commit-${id}`,
     createdAt: new Date(Date.UTC(2026, 11, 4, hour)).toISOString(), expiresAt: null,
-    status: "ready", metadata: "{}", ...overrides,
+    status: "ready", metadata: JSON.stringify({ source: snapshotSource(config.projects.app!, config.backends.local!) }), ...overrides,
   };
 }
 
@@ -52,6 +55,14 @@ describe("SnapshotService.resolve", () => {
     expect(service.resolve("app", "local")).toMatchObject({
       id: "current", project: "app", backend: "local", driver: "gondolin", workspace: "/workspace/app",
     });
+  });
+
+  it("keeps legacy snapshots listed and pinnable but requires fresh prepare for reuse", () => {
+    insertSnapshot(db, snapshot("legacy", 3, { status: "pending", metadata: "{}" }));
+    publishSnapshot(db, "legacy");
+    expect(service.list("app", "local").map(({ id }) => id)).toEqual(["legacy"]);
+    service.pin("legacy");
+    expect(() => service.resolve("app", "local")).toThrow(/No ready snapshot/);
   });
 
   it("rejects an expired head with an actionable error", () => {
@@ -96,6 +107,44 @@ describe("SnapshotService.gc", () => {
     expect(getSnapshot(db, "s0")).toBeUndefined();
   });
 
+  it("rechecks a pin added after candidate selection", async () => {
+    insertSnapshot(db, snapshot("first", 0));
+    insertSnapshot(db, snapshot("second", 1));
+    const original = backend.deleteSnapshot.bind(backend);
+    backend.deleteSnapshot = async (ref) => {
+      service.pin("second");
+      await original(ref);
+    };
+
+    const result = await service.gc({ retention: 0 });
+    expect(result.deleted).toEqual(["first"]);
+    expect(result.skipped).toContainEqual({ id: "second", reason: "pinned" });
+    expect(getSnapshot(db, "second")?.pinnedAt).toBeTruthy();
+  });
+
+  it("prevents pin and restore during deletion and retries a provider failure", async () => {
+    insertSnapshot(db, snapshot("old", 0));
+    const original = backend.deleteSnapshot.bind(backend);
+    backend.deleteSnapshot = async () => {
+      expect(() => service.pin("old")).toThrow(/unavailable/i);
+      expect(acquireSnapshotRestore(db, {
+        resourceType: "restore", resourceRef: "old", owner: "run",
+        createdAt: new Date().toISOString(), expiresAt: "2099-01-01T00:00:00.000Z",
+      })).toBe(false);
+      const concurrent = await service.gc({ retention: 0 });
+      expect(concurrent.skipped).toContainEqual({ id: "old", reason: "deletion in progress" });
+      throw new Error("provider unavailable");
+    };
+
+    const first = await service.gc({ retention: 0 });
+    expect(first.errors).toContainEqual({ id: "old", error: "provider unavailable" });
+    expect(getSnapshot(db, "old")?.status).toBe("deleting");
+    backend.deleteSnapshot = original;
+    const retry = await service.gc({ retention: 0 });
+    expect(retry.deleted).toEqual(["old"]);
+    expect(getSnapshot(db, "old")).toBeUndefined();
+  });
+
   it("dry-run reports candidates without provider or database deletion", async () => {
     insertSnapshot(db, snapshot("old", 0));
     const result = await service.gc({ dryRun: true, retention: 0 });
@@ -114,7 +163,13 @@ describe("SnapshotService.gc", () => {
     await writeFile(recent, "recent");
     await utimes(recent, new Date("2026-12-05T00:00:00.000Z"), new Date("2026-12-05T00:00:00.000Z"));
 
-    const result = await service.gc({ dryRun: true });
+    const spec = config.backends.local;
+    if (spec?.driver !== "gondolin") throw new Error("Expected Gondolin");
+    const driver = new GondolinDriver(spec, join(directory, "native"));
+    const realService = new SnapshotService({
+      db, config, backend: () => driver, now: () => new Date("2026-12-05T00:00:00.000Z"), graceMs: 60_000,
+    });
+    const result = await realService.gc({ dryRun: true });
     expect(result.candidates).toEqual(expect.arrayContaining(["pending", `file:${orphan}`]));
     expect(result.candidates).not.toContain(`file:${recent}`);
   });

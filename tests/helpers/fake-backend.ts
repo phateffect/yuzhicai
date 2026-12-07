@@ -5,7 +5,7 @@ import type {
   ExecResult,
   SandboxOptions,
   SandboxRef,
-  SnapshotInfo,
+  SavedSnapshot,
   SnapshotRef,
 } from "../../src/backends/types.js";
 
@@ -35,7 +35,7 @@ export class FakeBackend implements Backend {
       detachedSandbox: true,
       pty: true,
       snapshotExternalAccess: true,
-      snapshotTerminatesSource: true,
+      snapshotTerminatesSource: false,
     };
   }
 
@@ -61,9 +61,11 @@ export class FakeBackend implements Backend {
     return { id: sandbox.id };
   }
 
-  async snapshot(sandbox: SandboxRef, destination: string): Promise<SnapshotRef> {
+  pendingSnapshotRef?: (id: string) => string;
+
+  async snapshot(sandbox: SandboxRef, id: string): Promise<SavedSnapshot> {
     this.operations.push(`snapshot:${sandbox.id}`);
-    return { ref: destination };
+    return { ref: `fake-snapshot:${id}` };
   }
 
   async destroy(sandbox: SandboxRef): Promise<void> {
@@ -75,12 +77,4 @@ export class FakeBackend implements Backend {
     this.deletedSnapshots.push(snapshot.ref);
   }
 
-  async describeSnapshot(snapshot: SnapshotRef): Promise<SnapshotInfo> {
-    return {
-      ref: snapshot.ref,
-      createdAt: "2026-12-04T03:00:00.000Z",
-      guestAssetBuildId: "fake-image",
-      compatibleVmm: ["krun", "qemu"],
-    };
-  }
 }

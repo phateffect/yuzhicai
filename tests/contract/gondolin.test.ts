@@ -7,9 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import type { BackendSpec, NetworkProfile } from "../../src/config/schema.js";
+import type { GondolinBackendSpec, NetworkProfile } from "../../src/config/schema.js";
 import { GondolinDriver } from "../../src/backends/gondolin/driver.js";
-import { compileNetworkProfile } from "../../src/backends/gondolin/network.js";
+import { resolveNetworkProfile } from "../../src/network/profiles.js";
 import type { SandboxRef } from "../../src/backends/types.js";
 
 const enabled = process.env.YZC_RUN_GONDOLIN_CONTRACT === "1";
@@ -30,7 +30,7 @@ function checkPrerequisites(vmm: "krun" | "qemu"): void {
   }
 }
 
-function backend(vmm: "krun" | "qemu"): BackendSpec {
+function backend(vmm: "krun" | "qemu"): GondolinBackendSpec {
   return {
     driver: "gondolin",
     template: process.env.YZC_GONDOLIN_TEMPLATE ?? "alpine-base:latest",
@@ -85,7 +85,7 @@ describe.skipIf(!enabled)("real Gondolin Provider contracts", () => {
       });
       const host = contractHost();
       const port = await listen(server, host);
-      const driver = new GondolinDriver(backend(vmm));
+      const driver = new GondolinDriver(backend(vmm), directory);
       const sandboxes: SandboxRef[] = [];
       const oldCanary = `old-contract-${crypto.randomUUID()}`;
       const newCanary = `new-contract-${crypto.randomUUID()}`;
@@ -94,7 +94,7 @@ describe.skipIf(!enabled)("real Gondolin Provider contracts", () => {
 
       try {
         source = await driver.create(backend(vmm).template, {
-          network: compileNetworkProfile(network("OLD_CANARY", host), env),
+          network: resolveNetworkProfile(network("OLD_CANARY", host), env),
           sessionLabel: `yzc-contract-${vmm}`,
         });
         sandboxes.push(source);
@@ -107,12 +107,12 @@ describe.skipIf(!enabled)("real Gondolin Provider contracts", () => {
         expect(receivedAuthorization.at(-1)).toBe(`Bearer ${oldCanary}`);
 
         expect((await driver.exec(source, { argv: ["sh", "-lc", "printf base > /root/yzc-contract && sync"] })).exitCode).toBe(0);
-        expect((await driver.snapshot(source, snapshotRef.ref)).ref).toBe(snapshotRef.ref);
+        expect((await driver.snapshot(source, "prepared")).ref).toBe(snapshotRef.ref);
         const snapshotBytes = await readFile(snapshotRef.ref);
         expect(snapshotBytes.includes(Buffer.from(oldCanary))).toBe(false);
         expect(snapshotBytes.includes(Buffer.from(newCanary))).toBe(false);
 
-        const restoredOptions = { network: compileNetworkProfile(network("NEW_CANARY", host), env) };
+        const restoredOptions = { network: resolveNetworkProfile(network("NEW_CANARY", host), env) };
         const first = await driver.restore(snapshotRef, restoredOptions);
         const second = await driver.restore(snapshotRef, restoredOptions);
         sandboxes.push(first, second);
