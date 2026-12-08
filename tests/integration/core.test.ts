@@ -174,14 +174,53 @@ describe("Yuzhicai environment consumption", () => {
     ]);
   });
 
-  it("starts restored sandboxes with project env and runs commands in the mise environment", async () => {
-    config.projects.app!.env = { HTTPS_PROXY: "http://proxy.example.test:1080" };
+  it("injects common and selected authorization env into run, launch and detach", async () => {
+    config.defaults.env = { HTTPS_PROXY: "http://proxy.example.test:1080", COMMON_ONLY: "common", SHARED: "common" };
+    config.authorization.selected = {
+      host: "nexus.example.test", type: "header", args: ["X-Key", "env:AUTH_TOKEN"],
+      env: { AUTH_ONLY: "selected", SHARED: "authorization" },
+    };
+    config.authorization.unused = {
+      host: "unused.example.test", type: "header", args: ["X-Key", "env:AUTH_TOKEN"], env: { UNSELECTED: "unused" },
+    };
+    config.projects.app!.authorizations = ["selected"];
+    config.projects.app!.trusted = true;
+    config.projects.app!.env = { PROJECT_ONLY: "project", SHARED: "project" };
+    core = new Yuzhicai({
+      db, config, store, backend: () => backend,
+      snapshotsDir: join(directory, "snapshots"), jobsDir: join(directory, "jobs"), env: { AUTH_TOKEN: "real-canary" },
+    });
     const restored = vi.spyOn(backend, "restore");
+    const env = {
+      HTTPS_PROXY: "http://proxy.example.test:1080",
+      COMMON_ONLY: "common",
+      AUTH_ONLY: "selected",
+      PROJECT_ONLY: "project",
+      SHARED: "project",
+      NO_PROXY: "localhost,127.0.0.1,nexus.example.test",
+      no_proxy: "localhost,127.0.0.1,nexus.example.test",
+    };
+
     seedSnapshot();
     await core.run({ project: "app", command: ["java", "-version"] });
-    const env = { HTTPS_PROXY: "http://proxy.example.test:1080", NO_PROXY: "localhost,127.0.0.1", no_proxy: "localhost,127.0.0.1" };
-    expect(restored).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ env }));
-    expect(backend.commands.at(-1)).toMatchObject({ argv: ["mise", "exec", "--", "java", "-version"], env });
+    const launched = await core.launch({ project: "app" });
+    await launched.dispose();
+    await core.detach({ project: "app" });
+
+    expect(restored).toHaveBeenCalledTimes(3);
+    for (const call of restored.mock.calls) {
+      expect(call[1]).toMatchObject({ env });
+      expect(JSON.stringify(call[1].env)).not.toContain("real-canary");
+    }
+    expect(backend.commands.length).toBeGreaterThan(0);
+    for (const command of backend.commands) {
+      expect(command.env).toEqual(env);
+      expect(command.env).not.toHaveProperty("UNSELECTED");
+      expect(JSON.stringify(command.env)).not.toContain("real-canary");
+    }
+    expect(backend.commands).toContainEqual(expect.objectContaining({
+      argv: ["mise", "exec", "--", "java", "-version"], env,
+    }));
   });
 
   it("cleans up the sandbox when a foreground command is cancelled", async () => {

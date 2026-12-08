@@ -66,7 +66,7 @@ export class PrepareEngine {
       jobCreated = true;
       const network = resolveNetworkProfile(profile, this.options.env);
       secrets = networkSecretValues(network);
-      const env = projectEnvironment(project, network);
+      const env = projectEnvironment(this.options.config, projectId, network);
       const logger = new JobLogger(this.options.jobsDir, jobId, secrets);
       const previous = prepareOptions.clean ? undefined : reusableHead(this.options.db, projectId, backendId, source, Date.now());
       const sandboxOptions = {

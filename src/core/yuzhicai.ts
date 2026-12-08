@@ -289,7 +289,7 @@ export class Yuzhicai {
     if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${options.project}`, 2, "Enable the project in config.toml.");
     const profile = projectNetworkProfile(this.options.config, options.project, options.network);
     const network = resolveNetworkProfile(profile, this.options.env);
-    const env = projectEnvironment(project, network);
+    const env = projectEnvironment(this.options.config, options.project, network);
     const secretValues = networkSecretValues(network);
     const backend = this.#backend(backendId);
     let snapshot: SnapshotDescriptor;

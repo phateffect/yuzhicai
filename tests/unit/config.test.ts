@@ -119,6 +119,46 @@ describe("parseConfig", () => {
     expect(config.backends.local).toMatchObject({ vmm: "qemu" });
   });
 
+  it("parses common and named authorization environments", () => {
+    const config = parseConfig({
+      defaults: { env: { HTTPS_PROXY: "http://proxy.example.test:1080", COMMON: "literal" } },
+      authorization: {
+        gitlab: {
+          host: "git.example.test", type: "gitlab", args: ["env:GITLAB_PAT"],
+          env: { GIT_CONFIG_COUNT: "1", DUMMY_PASSWORD: "not-a-secret" },
+        },
+      },
+      projects: { app: { ...publicProject(), backends: [], trusted: true, authorizations: ["gitlab"] } },
+    });
+    expect(config.defaults.env).toEqual({ HTTPS_PROXY: "http://proxy.example.test:1080", COMMON: "literal" });
+    expect(config.authorization.gitlab?.env).toEqual({ GIT_CONFIG_COUNT: "1", DUMMY_PASSWORD: "not-a-secret" });
+  });
+
+  it("rejects removed prepareEnv declarations", () => {
+    expect(() => parseConfig({
+      projects: { app: { ...publicProject(), backends: [], prepareEnv: { MISE_LOG_LEVEL: "debug" } } },
+    })).toThrow(/prepareEnv/);
+  });
+
+  it.each([
+    { defaults: { env: { TOKEN: "env:HOST_TOKEN" } } },
+    { defaults: { env: { "INVALID-NAME": "value" } } },
+    { defaults: { env: { NUL: "before\0after" } } },
+    { authorization: { gitlab: { host: "git.example.test", type: "gitlab", args: ["env:PAT"], env: { TOKEN: "env:HOST_TOKEN" } } } },
+    { authorization: { gitlab: { host: "git.example.test", type: "gitlab", args: ["env:PAT"], env: { "INVALID-NAME": "value" } } } },
+    { authorization: { gitlab: { host: "git.example.test", type: "gitlab", args: ["env:PAT"], env: { NUL: "before\0after" } } } },
+  ])("rejects unsafe common or named authorization environments %#", (input) => {
+    expect(() => parseConfig(input)).toThrow();
+  });
+
+  it("rejects environments on inline network profile authorizations", () => {
+    expect(() => parseConfig({
+      "network-profiles": { private: { authorization: [{
+        host: "git.example.test", type: "gitlab", args: ["env:PAT"], env: { COMMON: "value" },
+      }] } },
+    })).toThrow(/named authorization/i);
+  });
+
   it.each([
     "http://example.test/app.git",
     "https://user:password@example.test/app.git",
@@ -197,10 +237,14 @@ describe("parseConfig", () => {
 describe("ConfigStore", () => {
   it("round-trips a shared authorization and applies it to each referencing project", async () => {
     const store = new ConfigStore(join(await temporaryDirectory(), "config.toml"));
-    const gitlab = { host: "git.example.test", type: "basic_auth", args: ["oauth2", "env:GITLAB_PAT"] };
+    const gitlab = {
+      host: "git.example.test", type: "basic_auth", args: ["oauth2", "env:GITLAB_PAT"],
+      env: { DUMMY_USERNAME: "readonly", SHARED: "authorization" },
+    };
     const nexus = { host: "nexus.example.test", type: "basic_auth", args: ["reader", "env:NEXUS_PASSWORD"] };
     const project = { ...publicProject(), backends: [], trusted: true, authorizations: ["gitlab"] };
     const config = parseConfig({
+      defaults: { env: { HTTPS_PROXY: "http://proxy.example.test:1080", SHARED: "common" } },
       authorization: { gitlab, nexus },
       "network-profiles": { restricted: { allowed: ["git.example.test"] } },
       projects: { app: project, other: { ...project, authorizations: ["gitlab", "nexus"] } },

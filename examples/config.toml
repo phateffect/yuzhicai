@@ -2,6 +2,10 @@
 backend = "aliyun"
 retention = 3
 
+# Optional non-secret variables for every project's prepare and runtime.
+# [defaults.env]
+# HTTPS_PROXY = "http://proxy.example.com:1080"
+
 [backends.aliyun]
 driver = "e2b"
 provider = "aliyun"
@@ -32,12 +36,12 @@ MISE_LOG_LEVEL = "info"
 # type = "gitlab"
 # args = ["env:GITLAB_PAT"]
 
+# Optional non-secret variables applied only when this authorization is selected.
+# [authorization.gitlab.env]
+# GIT_TERMINAL_PROMPT = "0"
+
 [projects.mise]
 repository = "https://github.com/jdx/mise.git"
 branch = "main"
 workspace = "/home/user/workspace/mise"
 trusted = false
-
-# Optional non-secret variables for prepare and runtime.
-# [projects.mise.env]
-# HTTPS_PROXY = "http://proxy.example.com:1080"

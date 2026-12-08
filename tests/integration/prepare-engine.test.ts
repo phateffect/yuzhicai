@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseConfig, type Config } from "../../src/config/schema.js";
 import { createDatabase, type AppDatabase } from "../../src/db/database.js";
 import { getSnapshot, getSnapshotHead, insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
@@ -83,24 +83,68 @@ describe("PrepareEngine", () => {
     ]);
   });
 
-  it("passes only configured prepare env and merges all effective credential hosts into both proxy bypass variables", async () => {
-    config.authorization.registry = { host: "nexus.example.test", type: "header", args: ["X-Key", "env:GIT_TOKEN"] };
-    config.projects.app!.authorizations = ["registry"];
-    config["network-profiles"].company!.headers["unused.example.test"] = {};
-    config.projects.app!.prepareEnv = {
+  it("merges common, selected authorization and project env for create, restore, exec and shell initialization", async () => {
+    config.defaults.env = {
       HTTPS_PROXY: "http://proxy.example.test:1080",
-      NO_PROXY: "localhost, GIT.EXAMPLE.TEST",
+      COMMON_ONLY: "common",
+      AUTH_PRECEDENCE: "common",
+      PROJECT_PRECEDENCE: "common",
+      NO_PROXY: "default.example.test",
+    };
+    config.authorization.first = {
+      host: "first.example.test", type: "header", args: ["X-Key", "env:GIT_TOKEN"],
+      env: { FIRST_ONLY: "first", AUTH_PRECEDENCE: "first", AUTH_ORDER: "first", PROJECT_PRECEDENCE: "first" },
+    };
+    config.authorization.second = {
+      host: "second.example.test", type: "header", args: ["X-Key", "env:GIT_TOKEN"],
+      env: { SECOND_ONLY: "second", AUTH_ORDER: "second" },
+    };
+    config.authorization.unused = {
+      host: "unused.example.test", type: "header", args: ["X-Key", "env:GIT_TOKEN"], env: { UNSELECTED: "unused" },
+    };
+    config.projects.app!.authorizations = ["first", "second"];
+    config.projects.app!.env = {
+      PROJECT_PRECEDENCE: "project",
       no_proxy: "other.example.test,localhost",
       ORG_GRADLE_PROJECT_nexusUsername: "fakeUser",
     };
-    const bypass = "localhost,127.0.0.1,git.example.test,other.example.test,nexus.example.test";
+    config["network-profiles"].company!.headers["empty.example.test"] = {};
+    const created = vi.spyOn(backend, "create");
+    const restored = vi.spyOn(backend, "restore");
+    const expected = {
+      HTTPS_PROXY: "http://proxy.example.test:1080",
+      COMMON_ONLY: "common",
+      FIRST_ONLY: "first",
+      SECOND_ONLY: "second",
+      AUTH_PRECEDENCE: "first",
+      AUTH_ORDER: "second",
+      PROJECT_PRECEDENCE: "project",
+      ORG_GRADLE_PROJECT_nexusUsername: "fakeUser",
+      NO_PROXY: "localhost,127.0.0.1,default.example.test,other.example.test,git.example.test,first.example.test,second.example.test",
+      no_proxy: "localhost,127.0.0.1,default.example.test,other.example.test,git.example.test,first.example.test,second.example.test",
+    };
+
     await engine.prepare("app", "local");
+    await engine.prepare("app", "local");
+
+    expect(created).toHaveBeenCalledWith("coding-base", expect.objectContaining({ env: expected }));
+    expect(restored).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ env: expected }));
     expect(backend.commands.length).toBeGreaterThan(0);
     for (const command of backend.commands) {
-      expect(command.env).toEqual({ ...config.projects.app!.prepareEnv, NO_PROXY: bypass, no_proxy: bypass });
+      expect(command.env).toEqual(expected);
       expect(JSON.stringify(command.env)).not.toContain("real-canary");
+      expect(command.env).not.toHaveProperty("UNSELECTED");
     }
-    expect(config.projects.app!.prepareEnv.NO_PROXY).toBe("localhost, GIT.EXAMPLE.TEST");
+    const profiles = backend.commands.filter(({ label }) => label === "initialize project shell");
+    expect(profiles).toHaveLength(2);
+    for (const command of profiles) {
+      expect(command.argv.at(-1)).toContain("export COMMON_ONLY='common'");
+      expect(command.argv.at(-1)).toContain("export FIRST_ONLY='first'");
+      expect(command.argv.at(-1)).toContain("export PROJECT_PRECEDENCE='project'");
+      expect(command.argv.at(-1)).not.toContain("UNSELECTED");
+    }
+    expect(config.defaults.env.NO_PROXY).toBe("default.example.test");
+    expect(config.projects.app!.env!.no_proxy).toBe("other.example.test,localhost");
   });
 
   it("persists the actual provider reference for subsequent restores", async () => {

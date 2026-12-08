@@ -1,9 +1,18 @@
 import type { Command } from "../backends/types.js";
-import type { ProjectSpec } from "../config/schema.js";
+import type { Config, ProjectSpec } from "../config/schema.js";
 import type { ResolvedNetworkProfile } from "../network/profiles.js";
 
-export function projectEnvironment(project: ProjectSpec, network: ResolvedNetworkProfile): Record<string, string> {
-  const env = { ...project.prepareEnv, ...project.env };
+export function projectEnvironment(config: Config, projectId: string, network: ResolvedNetworkProfile): Record<string, string> {
+  const project = config.projects[projectId];
+  if (!project) throw new Error(`Unknown project: ${projectId}`);
+  const authorizationEnvironments = (project.authorizations ?? []).map((id) => {
+    const authorization = config.authorization[id];
+    if (!authorization) throw new Error(`Project ${projectId} references unknown authorization: ${id}`);
+    return authorization.env ?? {};
+  });
+  const env: Record<string, string> = Object.assign(
+    {}, config.defaults.env, ...authorizationEnvironments, project.env,
+  );
   const hosts = Object.entries(network.headers).filter(([, headers]) => Object.keys(headers).length > 0).map(([host]) => host);
   const bypass = [...new Set([
     "localhost", "127.0.0.1", ...(env.NO_PROXY ?? "").split(","), ...(env.no_proxy ?? "").split(","), ...hosts,

@@ -73,16 +73,21 @@ mise run prepare
 
 yuzhicai does not infer languages or package managers. The project owns those tasks. The Gondolin driver sets `tmpfs: {}` by default so normal scratch paths are captured by disk checkpoints; project state in external VFS mounts is not captured.
 
-Set non-secret process variables for prepare and runtime in a project's `env` table.
+Set non-secret process variables for prepare and runtime in `[defaults.env]` for every project or in a project's `env` table for one project.
 
 ```toml
-[projects.private-example.env]
+[defaults.env]
 HTTPS_PROXY = "http://proxy.example.com:1080"
+
+[projects.private-example.env]
+MISE_LOG_LEVEL = "info"
 ```
 
-Both proxy bypass variables include `localhost`, `127.0.0.1`, the effective header-injection hosts and any extra entries in `NO_PROXY` or `no_proxy`. Clients that honor them use the backend credential-injection path for those hosts. Existing `prepareEnv` declarations still load, with `env` taking precedence. Keep real credentials in network authorization rules.
+A selected named authorization can also contribute an `env` table, as shown below. Values merge in this order: `defaults.env`, each selected `authorization.<name>.env` in the project's `authorizations` order, then project `env`. Later values override earlier ones.
 
-`yzc run` launches commands through `mise exec`. Prepare also saves shell startup configuration in the project snapshot. A Bash, Zsh or POSIX login shell opened as the prepared user can load the project variables and mise when started from that snapshot. A shell opened in the user's home starts in the project workspace. A bare provider template supplies the base tools and needs a project snapshot for project-specific setup. When a console starts a snapshot directly, the provider needs its own authorization rules for access to private services. [mise shell setup](https://mise.jdx.dev/shell-setup.html)
+Both proxy bypass variables are calculated after this merge and include `localhost`, `127.0.0.1`, the effective header-injection hosts and any extra entries in `NO_PROXY` or `no_proxy`. Clients that honor them use the backend credential-injection path for those hosts. All common, authorization and project environment values must be non-secret literals; `env:` references are rejected. Keep real credentials in network authorization rules.
+
+`yzc run` launches commands through `mise exec`. Prepare also saves shell startup configuration in the project snapshot. A Bash, Zsh or POSIX login shell opened as the prepared user can load the effective variables and mise when started from that snapshot. A shell opened in the user's home starts in the project workspace. A bare provider template supplies the base tools and needs a project snapshot for project-specific setup. When a console starts a snapshot directly, the provider needs its own authorization rules for access to private services. [mise shell setup](https://mise.jdx.dev/shell-setup.html)
 
 ## Private repositories and package registries
 
@@ -93,6 +98,9 @@ Define each reusable authorization once and list its name in each project's `aut
 host = "git.example.com"
 type = "gitlab"
 args = ["env:GITLAB_PAT"]
+
+[authorization.gitlab.env]
+GIT_TERMINAL_PROMPT = "0"
 
 [authorization.github]
 host = "github.com"
@@ -114,6 +122,8 @@ repository = "https://git.example.com/team/private-example.git"
 authorizations = ["gitlab", "github", "nexus", "registry"]
 trusted = true
 ```
+
+The optional `[authorization.<name>.env]` table applies only to projects that select that named authorization. Inline authorization rules in network profiles do not support `env`.
 
 `gitlab` and `github` turn a token reference into Basic authentication for Git over HTTPS. Use a GitLab PAT with `read_repository` or a GitHub token with read access to its target repositories. `basic_auth` takes a username and a password reference. `header` takes a header name and a reference to its complete value. For Bearer authentication, set `args = ["Authorization", "env:API_AUTH"]` and put the full `Bearer …` value in `API_AUTH`. [GitLab PAT documentation](https://docs.gitlab.com/user/profile/personal_access_tokens/) [GitHub PAT documentation](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
 
