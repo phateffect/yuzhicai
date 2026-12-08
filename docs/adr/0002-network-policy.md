@@ -11,3 +11,9 @@ Real values never need to enter the guest environment, filesystem, Git configura
 ## Consequences
 
 Secrets can be rotated without rebuilding a snapshot. Checkpoints are always loaded from disk before resume, preventing old in-memory VM options from supplying stale policy. Hooks never log requests because later phases may contain substituted values. Unverified client-independent lifetime and reconnection remain disabled rather than assumed.
+
+## Aliyun Agent Sandbox
+
+Network profiles accept raw environment-backed headers and GitLab, GitHub, Basic Auth and custom header recipes. Resolve recipes before calling the backend. Aliyun Agent Sandbox sends rules for exact destinations on HTTPS port 443 to its egress gateway. Clear the rules before snapshotting and preserve the configured outbound selectors. Resolve the current profile again on restore. A VPC can use the template's network access with no project-level allowlist.
+
+Define reusable recipes under `[authorization.<name>]` and attach them with project `authorizations`. Merge them with the selected network profile when creating or restoring a sandbox. Require project trust and reject recipe headers that repeat an existing header at the same destination, comparing names case-insensitively. A project can reference credentials without declaring a network profile.

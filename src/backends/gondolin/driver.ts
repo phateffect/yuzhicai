@@ -136,6 +136,7 @@ export class GondolinDriver implements Backend {
     }
     const execOptions: ExecOptions = {
       ...(command.cwd ? { cwd: command.cwd } : {}),
+      ...(command.env ? { env: command.env } : {}),
       ...(command.signal ? { signal: command.signal } : {}),
       ...(command.stdin ? { stdin: command.pty ? true : command.stdin as import("node:stream").Readable } : {}),
       ...(command.stdout ? { stdout: command.stdout } : {}),
@@ -253,7 +254,7 @@ export class GondolinDriver implements Backend {
       memory: this.config.memory,
       cpus: this.config.cpus,
       tmpfs: {},
-      env: network.env,
+      env: { ...options.env, ...network.env },
       httpHooks: network.httpHooks,
       sessionLabel: options.sessionLabel ?? "yuzhicai",
       debugLog: null,

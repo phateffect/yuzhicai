@@ -16,6 +16,7 @@ import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.
 import { reusableHead, snapshotSource } from "../snapshots/source.js";
 import { safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 import { workspaceCommands } from "./commands.js";
+import { projectEnvironment, shellInitialization } from "./environment.js";
 
 export interface PrepareEngineOptions {
   db: AppDatabase;
@@ -65,9 +66,13 @@ export class PrepareEngine {
       jobCreated = true;
       const network = resolveNetworkProfile(profile, this.options.env);
       secrets = networkSecretValues(network);
+      const env = projectEnvironment(project, network);
       const logger = new JobLogger(this.options.jobsDir, jobId, secrets);
       const previous = prepareOptions.clean ? undefined : reusableHead(this.options.db, projectId, backendId, source, Date.now());
-      const sandboxOptions = { network, sessionLabel: `yzc-prepare-${jobId}` };
+      const sandboxOptions = {
+        network, env, sessionLabel: `yzc-prepare-${jobId}`,
+        ...(this.options.signal ? { signal: this.options.signal } : {}),
+      };
       if (previous) {
         const restoreLease = createLease("prepare-restore", previous.id, jobId);
         if (!acquireSnapshotRestore(this.options.db, restoreLease)) {
@@ -88,17 +93,19 @@ export class PrepareEngine {
         createdAt: new Date().toISOString(), expiresAt: null, metadata: "{}",
       }).id;
 
-      for (const command of workspaceCommands(project, previous ? { clone: false } : { clone: true })) {
-        await this.#execute(backend, sandbox, command, jobId, lease, logger);
+      for (const command of workspaceCommands(project, previous ? { clone: false } : { clone: true }, backendSpec.driver === "e2b" && secrets.length > 0)) {
+        await this.#execute(backend, sandbox, { ...command, env }, jobId, lease, logger);
       }
-      await this.#execute(backend, sandbox, { argv: ["sync"], cwd: project.workspace! }, jobId, lease, logger);
-      const commitResult = await this.#execute(backend, sandbox, { argv: ["git", "rev-parse", "HEAD"], cwd: project.workspace! }, jobId, lease, logger);
+      await this.#execute(backend, sandbox, shellInitialization(project, env), jobId, lease, logger);
+      const workspace = { cwd: project.workspace!, env };
+      await this.#execute(backend, sandbox, { ...workspace, argv: ["sync"] }, jobId, lease, logger);
+      const commitResult = await this.#execute(backend, sandbox, { ...workspace, argv: ["git", "rev-parse", "HEAD"] }, jobId, lease, logger);
       const commit = commitResult.stdout.trim();
 
       const snapshotId = randomUUID();
       const createdAt = this.#nextSnapshotTimestamp(projectId, backendId);
       const row = {
-        id: snapshotId, projectId, backendId, templateRef: backendSpec.template, gitCommit: commit, createdAt,
+        id: snapshotId, projectId, backendId, templateRef: previous?.templateRef ?? sandbox.templateRef ?? backendSpec.template, gitCommit: commit, createdAt,
         status: "pending" as const, metadata: JSON.stringify({ source, workspace: project.workspace, prepareJobId: jobId }),
       };
       const reservedRef = backend.pendingSnapshotRef?.(snapshotId);
@@ -183,7 +190,7 @@ export class PrepareEngine {
   }
 
   async #execute(backend: Backend, sandbox: SandboxRef, command: Command, jobId: string, lease: LeaseInput, logger: JobLogger) {
-    const step = command.argv.join(" ");
+    const step = command.label ?? command.argv.join(" ");
     await this.#step(step, jobId, lease, logger);
     const result = await backend.exec(sandbox, {
       ...command,

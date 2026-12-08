@@ -155,14 +155,14 @@ describe("Yuzhicai environment consumption", () => {
   it("runs a foreground command, propagates its exit code and destroys the sandbox", async () => {
     seedSnapshot();
     backend.execHandler = (command) => ({
-      exitCode: command.argv[0] === "exit" ? 23 : 0,
+      exitCode: command.argv[3] === "exit" ? 23 : 0,
       stdout: command.argv.includes("rev-parse") ? "a82f9c1\n" : "",
       stderr: "",
     });
     const result = await core.run({ project: "app", command: ["exit", "23"] });
     expect(result.exitCode).toBe(23);
     expect(result.descriptor.sandboxId).toBe("vm-1");
-    expect(backend.commands.at(-1)).toMatchObject({ argv: ["exit", "23"], cwd: "/workspace/app" });
+    expect(backend.commands.at(-1)).toMatchObject({ argv: ["mise", "exec", "--", "exit", "23"], cwd: "/workspace/app" });
     expect(backend.destroyed).toEqual(["vm-1"]);
   });
 
@@ -174,6 +174,16 @@ describe("Yuzhicai environment consumption", () => {
     ]);
   });
 
+  it("starts restored sandboxes with project env and runs commands in the mise environment", async () => {
+    config.projects.app!.env = { HTTPS_PROXY: "http://proxy.example.test:1080" };
+    const restored = vi.spyOn(backend, "restore");
+    seedSnapshot();
+    await core.run({ project: "app", command: ["java", "-version"] });
+    const env = { HTTPS_PROXY: "http://proxy.example.test:1080", NO_PROXY: "localhost,127.0.0.1", no_proxy: "localhost,127.0.0.1" };
+    expect(restored).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ env }));
+    expect(backend.commands.at(-1)).toMatchObject({ argv: ["mise", "exec", "--", "java", "-version"], env });
+  });
+
   it("cleans up the sandbox when a foreground command is cancelled", async () => {
     seedSnapshot();
     const controller = new AbortController();
@@ -183,7 +193,7 @@ describe("Yuzhicai environment consumption", () => {
     });
     let started = false;
     backend.execHandler = async (command) => {
-      if (command.argv[0] !== "sleep") {
+      if (command.argv[3] !== "sleep") {
         return { exitCode: 0, stdout: command.argv.includes("rev-parse") ? "a82f9c1\n" : "", stderr: "" };
       }
       started = true;

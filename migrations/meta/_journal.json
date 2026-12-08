@@ -8,6 +8,13 @@
       "when": 1796401578087,
       "tag": "0000_smart_blob",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1796633759692,
+      "tag": "0001_certain_exiles",
+      "breakpoints": true
     }
   ]
 }

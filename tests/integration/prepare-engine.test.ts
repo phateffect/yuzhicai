@@ -83,6 +83,26 @@ describe("PrepareEngine", () => {
     ]);
   });
 
+  it("passes only configured prepare env and merges all effective credential hosts into both proxy bypass variables", async () => {
+    config.authorization.registry = { host: "nexus.example.test", type: "header", args: ["X-Key", "env:GIT_TOKEN"] };
+    config.projects.app!.authorizations = ["registry"];
+    config["network-profiles"].company!.headers["unused.example.test"] = {};
+    config.projects.app!.prepareEnv = {
+      HTTPS_PROXY: "http://proxy.example.test:1080",
+      NO_PROXY: "localhost, GIT.EXAMPLE.TEST",
+      no_proxy: "other.example.test,localhost",
+      ORG_GRADLE_PROJECT_nexusUsername: "fakeUser",
+    };
+    const bypass = "localhost,127.0.0.1,git.example.test,other.example.test,nexus.example.test";
+    await engine.prepare("app", "local");
+    expect(backend.commands.length).toBeGreaterThan(0);
+    for (const command of backend.commands) {
+      expect(command.env).toEqual({ ...config.projects.app!.prepareEnv, NO_PROXY: bypass, no_proxy: bypass });
+      expect(JSON.stringify(command.env)).not.toContain("real-canary");
+    }
+    expect(config.projects.app!.prepareEnv.NO_PROXY).toBe("localhost, GIT.EXAMPLE.TEST");
+  });
+
   it("persists the actual provider reference for subsequent restores", async () => {
     backend.pendingSnapshotRef = (id) => `reserved:${id}`;
     backend.snapshot = async () => ({ ref: "provider:checkpoint", expiresAt: "2099-01-01T00:00:00.000Z" });

@@ -3,6 +3,17 @@ import { dirname, join } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { parseConfig, type Config } from "./schema.js";
 
+function declarations(config: Config) {
+  const backends = Object.fromEntries(Object.entries(config.backends).map(([id, backend]) => {
+    if (backend.driver !== "e2b" || !backend.build) return [id, backend];
+    const { template: _alias, build, ...declaration } = backend;
+    if (!build.sizes) return [id, { ...declaration, build }];
+    const { cpu: _cpu, memoryGiB: _memory, ...batch } = build;
+    return [id, { ...declaration, build: batch }];
+  }));
+  return { ...config, backends };
+}
+
 export class ConfigStore {
   #queue: Promise<void> = Promise.resolve();
 
@@ -23,7 +34,7 @@ export class ConfigStore {
       const current = await this.load();
       const draft = structuredClone(current);
       await mutator(draft);
-      const config = parseConfig(draft);
+      const config = parseConfig(declarations(draft));
       await this.#write(config);
       return config;
     });
@@ -38,7 +49,7 @@ export class ConfigStore {
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
       handle = await open(temporary, "wx", 0o600);
-      await handle.writeFile(stringify(config), "utf8");
+      await handle.writeFile(stringify(declarations(config)), "utf8");
       await handle.sync();
       await handle.close();
       handle = undefined;

@@ -32,7 +32,7 @@ Use the proxy only for downloads when needed. Never disable TLS verification.
 
 - `src/config`: validated TOML and atomic Config Store.
 - `src/network` and `src/backends/gondolin/network.ts`: secret resolution and policy compilation.
-- `src/backends`: internal Backend contract, Aliyun E2B adapter and Gondolin adapter.
+- `src/backends`: internal Backend contract, Aliyun E2B adapter and template builder, and Gondolin adapter.
 - `src/db` and `migrations`: Drizzle schema and migrations.
 - `src/prepare`: Git/mise orchestration.
 - `src/snapshots`: resolve, retention and GC.
@@ -43,9 +43,11 @@ Use the proxy only for downloads when needed. Never disable TLS verification.
 
 - Real credentials may exist only in the control plane and backend egress proxy.
 - Never inject real secrets into guest env/files, Git config, snapshots, logs or API output.
+- Keep project `env` limited to non-secret values. Prepare and run merge loopback and effective credential-injection hosts into `NO_PROXY` and `no_proxy`.
 - Use HTTPS repository URLs without embedded credentials.
-- Require explicit project trust for the effective credentialed profile, including run-time overrides.
-- Use exact hosts; `allowedInternal` is required for internal addresses.
+- Require explicit project trust for named authorizations and credentialed profiles, including run-time overrides.
+- Use exact hosts in project network rules. Gondolin requires `allowedInternal` for internal addresses. With no network profile configured, managed Aliyun VPC templates rely on provider routing and security groups. Optional host rules apply on create and restore.
+- Use explicit environment credentials for template management. Reject missing credentials before calling Alibaba Cloud OpenAPI. Keep them out of template build steps and guest config.
 - Recompile network policy on every create/restore and load checkpoints from disk.
 - Fail closed on unverified capabilities. Do not silently switch VMM or enable detached Run without independent-lifetime, external-access and persistent-authentication proof. Foreground Run and in-process launch use the Embedded lifecycle.
 - Unit doubles and fake backends are not real Provider contract evidence.

@@ -122,7 +122,16 @@ The revised mandatory Gondolin/QEMU consumption acceptance passes: foreground co
 
 The SDK integration uses pinned E2B 2.50.0 and accepts Aliyun regional endpoints. Unit tests exercise the adapter and opaque snapshot references. The real contract is pending a Snapshot-enabled Team and a template with Git and mise. It creates billable sandbox resources and cleans them up.
 
+Adapter tests verify exact-host HTTPS Header rules on create and restore, secret redaction, and rule removal before snapshot creation. If the network update fails, the adapter skips snapshot creation. Private Git HTTPS authentication and the provider's network-rule lifecycle still need real contract evidence. [Aliyun credential updates](https://help.aliyun.com/zh/agent-sandbox/update-credential-configuration)
+
+A live probe with the Beijing managed VPC template returned HTTP 500 for a synthetic rule keyed by `example.com:443` on both creation and update. The same template accepted a host-only synthetic rule on both operations. The documented host-only rule also matches HTTP port 80, so yuzhicai retains the explicit HTTPS port for credentials. The live `kt-mixer` attempt failed during sandbox creation before Git ran. [Aliyun credential rule matching](https://help.aliyun.com/zh/agent-sandbox/bring-your-own-credential-injection)
+
 ```bash
 # Supply E2B_API_KEY, E2B_API_URL, E2B_DOMAIN and YZC_ALIYUN_TEMPLATE.
 YZC_RUN_ALIYUN_CONTRACT=1 mise exec -- pnpm exec vitest run tests/contract/aliyun-e2b.test.ts
 ```
+
+
+Managed template tests cover the OpenAPI request shape, date and sequence allocation, ordered multi-size builds, build-only environment quoting, SQLite alias publication after readiness, recovery after interruption, and VPC profiles with and without optional host rules on create and restore. A live template build and VPC reachability test require real Team and VPC configuration plus explicit RAM credentials in environment variables.
+
+Prepare tests verify that configured process variables reach the backend and that both proxy bypass variables include each effective header-injection host. In the live kt-mixer run, the sandbox's system CA covered curl. Gradle resolved Nexus dependencies after the Agent Sandbox CA was imported into the project's JDK trust store. [Aliyun credential usage limits](https://help.aliyun.com/zh/agent-sandbox/credential-usage-limits)

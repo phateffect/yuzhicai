@@ -2,6 +2,7 @@ import type { Backend } from "../backends/types.js";
 import type { Config } from "../config/schema.js";
 import type { AppDatabase } from "../db/database.js";
 import { listAllSnapshots } from "../db/snapshots.js";
+import { authorizationSecretReference, networkSecretReferences } from "../network/profiles.js";
 import { resolveSecret, safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 
 export interface DoctorCheck {
@@ -53,17 +54,22 @@ export async function runDoctor(options: {
     }
   }
 
-  for (const [profileName, profile] of Object.entries(options.config["network-profiles"])) {
-    for (const [host, headers] of Object.entries(profile.headers)) {
-      for (const [header, reference] of Object.entries(headers)) {
-        try {
-          resolveSecret(reference, options.env);
-          checks.push({ name: `network.${profileName}.${host}.${header}`, status: "pass", message: `${reference} is resolvable` });
-        } catch (error) {
-          checks.push({ name: `network.${profileName}.${host}.${header}`, status: "fail", message: safeErrorMessage(error) });
-        }
-      }
+  function checkSecret(name: string, reference: string) {
+    try {
+      resolveSecret(reference, options.env);
+      checks.push({ name, status: "pass", message: `${reference} is resolvable` });
+    } catch (error) {
+      checks.push({ name, status: "fail", message: safeErrorMessage(error) });
     }
+  }
+
+  for (const [profileName, profile] of Object.entries(options.config["network-profiles"])) {
+    for (const { host, header, reference } of networkSecretReferences(profile)) {
+      checkSecret(`network.${profileName}.${host}.${header}`, reference);
+    }
+  }
+  for (const [id, authorization] of Object.entries(options.config.authorization)) {
+    checkSecret(`authorization.${id}`, authorizationSecretReference(authorization));
   }
 
   const now = Date.now();

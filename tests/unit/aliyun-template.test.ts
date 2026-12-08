@@ -1,0 +1,162 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AliyunTemplateBuilder, readTemplateCredentials, templateFingerprint, templateRequest } from "../../src/backends/e2b/template.js";
+import { parseConfig, type AliyunTemplateSpec } from "../../src/config/schema.js";
+import { createDatabase } from "../../src/db/database.js";
+
+const build: AliyunTemplateSpec = {
+  region: "cn-beijing", teamId: "team-test", cpu: 2, memoryGiB: 8, diskGiB: 15,
+  internetAccess: true, vpc: { id: "vpc-a", vSwitchIds: ["vsw-a"], securityGroupId: "sg-a" },
+};
+
+const databases: ReturnType<typeof createDatabase>[] = [];
+afterEach(() => {
+  vi.useRealTimers();
+  databases.splice(0).forEach((db) => db.$client.close());
+});
+
+describe("Aliyun managed templates", () => {
+  it("requires an explicit AccessKey pair and accepts an optional STS token", () => {
+    expect(() => readTemplateCredentials({ E2B_API_KEY: "fixture" })).toThrow(
+      /ALIBABA_CLOUD_ACCESS_KEY_ID.*ALIBABA_CLOUD_ACCESS_KEY_SECRET/,
+    );
+    expect(() => readTemplateCredentials({ ALIBABA_CLOUD_ACCESS_KEY_ID: "fixture-id" })).toThrow(
+      /ALIBABA_CLOUD_ACCESS_KEY_SECRET/,
+    );
+    expect(readTemplateCredentials({
+      ALIBABA_CLOUD_ACCESS_KEY_ID: "fixture-id",
+      ALIBABA_CLOUD_ACCESS_KEY_SECRET: "fixture-secret",
+      ALIBABA_CLOUD_SECURITY_TOKEN: "fixture-token",
+    })).toEqual({ accessKeyId: "fixture-id", accessKeySecret: "fixture-secret", securityToken: "fixture-token" });
+  });
+
+  it("derives the alias and builds a Gen2 template with resources, VPC and tool steps", () => {
+    expect(parseConfig({
+      backends: { cloud: { driver: "e2b", provider: "aliyun", build } },
+    }).backends.cloud?.template).toBe("2c8g");
+    expect(templateRequest(build, "yuzhi-2c8g-2026-12-08-1")).toMatchObject({
+      teamID: "team-test", name: "yuzhi-2c8g-2026-12-08-1", runtimeConfig: {
+        cpu: 2, memorySize: 8192, diskSize: 15360,
+        vpcConfig: { vpcId: "vpc-a", vSwitchIds: ["vsw-a"], securityGroupId: "sg-a" },
+        sandboxConfig: { generation: 2, steps: expect.arrayContaining([
+          expect.objectContaining({ type: "RUN", args: [expect.stringContaining("git"), "root"] }),
+        ]) },
+      },
+    });
+    expect(templateRequest(build, "yuzhi-2c8g-2026-12-08-1").runtimeConfig.sandboxConfig.steps[0]?.args[0])
+      .toContain("/download/v2026.12.5/mise-v2026.12.5-linux-x64");
+  });
+
+  it("uses the requested size and passes literal build environment to the tool step", async () => {
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    const cfg = parseConfig({
+      backends: { cloud: { driver: "e2b", provider: "aliyun", build: {
+        region: "cn-beijing", teamId: "team-test", sizes: ["1c1g", "1c2g"],
+        env: { MISE_LOG_LEVEL: "debug", EXAMPLE: "one'two $HOME" },
+      } } },
+    });
+    const backend = cfg.backends.cloud;
+    if (backend?.driver !== "e2b" || !backend.build) throw new Error("Expected managed E2B");
+    expect(backend.template).toBe("1c1g");
+    const api = {
+      list: vi.fn().mockResolvedValue([]),
+      create: vi.fn().mockResolvedValueOnce("tmpl-small").mockResolvedValueOnce("tmpl-large"),
+      status: vi.fn().mockResolvedValue({ state: "ready" }),
+    };
+    const service = new AliyunTemplateBuilder(db, backend.build, () => api);
+    await expect(service.ensure()).resolves.toEqual({ alias: "1c1g", templateId: "tmpl-small" });
+    await expect(service.ensure(undefined, "1c2g")).resolves.toEqual({ alias: "1c2g", templateId: "tmpl-large" });
+    const larger = api.create.mock.calls[1]![0];
+    expect(larger.runtimeConfig).toMatchObject({ cpu: 1, memorySize: 2048 });
+    expect(larger.runtimeConfig.sandboxConfig.steps[0].args[0]).toContain("MISE_LOG_LEVEL='debug'");
+    expect(larger.runtimeConfig.sandboxConfig.steps[0].args[0]).toContain(`EXAMPLE='one'"'"'two $HOME'`);
+    await expect(service.ensure(undefined, "4c4g")).rejects.toThrow(/4c4g/);
+  });
+
+  it("records the returned ID and never recreates the same template", async () => {
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    const api = {
+      list: vi.fn().mockResolvedValue([]),
+      create: vi.fn().mockResolvedValue("tmpl-01"),
+      status: vi.fn().mockResolvedValue({ state: "ready" }),
+    };
+    const service = new AliyunTemplateBuilder(db, build, () => api);
+    await expect(service.ensure()).resolves.toMatchObject({ alias: "2c8g", templateId: "tmpl-01" });
+    await expect(new AliyunTemplateBuilder(db, build, () => api).ensure()).resolves.toMatchObject({ templateId: "tmpl-01" });
+    expect(api.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("increments explicitly rebuilt versions by date and keeps prepare on the latest ready ID", async () => {
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    vi.setSystemTime(new Date("2026-12-07T16:05:00Z"));
+    const api = {
+      list: vi.fn().mockResolvedValue([
+        { name: "yuzhi-2c8g-2026-12-08-9", id: "older" },
+        { name: "yuzhi-2c8g-2026-12-08-10", id: "latest" },
+        { name: "yuzhi-2c8g-2026-12-07-99", id: "yesterday" },
+        { name: "yuzhi-4c8g-2026-12-08-99", id: "other-size" },
+      ]),
+      create: vi.fn().mockResolvedValueOnce("tmpl-11").mockResolvedValueOnce("tmpl-tomorrow"),
+      status: vi.fn().mockResolvedValue({ state: "ready" }),
+    };
+    const service = new AliyunTemplateBuilder(db, build, () => api);
+    await expect(service.ensure(undefined, undefined, { rebuild: true })).resolves.toMatchObject({ templateId: "tmpl-11" });
+    expect(api.create.mock.calls[0]?.[0].name).toBe("yuzhi-2c8g-2026-12-08-11");
+    await expect(service.ensure()).resolves.toMatchObject({ templateId: "tmpl-11" });
+    expect(api.list).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(new Date("2026-12-08T16:05:00Z"));
+    await expect(service.ensure(undefined, undefined, { rebuild: true })).resolves.toMatchObject({ templateId: "tmpl-tomorrow" });
+    expect(api.create.mock.calls[1]?.[0].name).toBe("yuzhi-2c8g-2026-12-09-1");
+  });
+
+  it("recovers an already submitted managed template without a local record", async () => {
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    const api = {
+      list: vi.fn().mockResolvedValue([{
+        name: "yzc-2c8g", id: "tmpl-recovered", fingerprint: templateFingerprint(build), state: "ready",
+      }]),
+      create: vi.fn(),
+      status: vi.fn().mockResolvedValue({ state: "ready" }),
+    };
+    const service = new AliyunTemplateBuilder(db, build, () => api);
+    await expect(service.ensure()).resolves.toMatchObject({ templateId: "tmpl-recovered" });
+    expect(api.create).not.toHaveBeenCalled();
+    await service.ensure();
+    expect(api.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("resumes a submitted build after a temporary polling failure", async () => {
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    const status = vi.fn().mockRejectedValueOnce(new Error("temporary transport failure")).mockResolvedValue({ state: "ready" });
+    const api = {
+      list: vi.fn().mockResolvedValueOnce([]).mockResolvedValue([{
+        name: "yuzhi-2c8g-2026-12-08-1", id: "tmpl-01", fingerprint: templateFingerprint(build), state: "building",
+      }]),
+      create: vi.fn().mockResolvedValue("tmpl-01"), status,
+    };
+    const service = new AliyunTemplateBuilder(db, build, () => api);
+    await expect(service.ensure()).rejects.toThrow(/temporary transport failure/);
+    await expect(service.ensure(undefined, undefined, { rebuild: true })).resolves.toMatchObject({ templateId: "tmpl-01" });
+    expect(api.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the previous ready template on failure and builds when the VPC changes", async () => {
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    const api = {
+      list: vi.fn().mockResolvedValue([]),
+      create: vi.fn().mockResolvedValueOnce("tmpl-old").mockResolvedValueOnce("tmpl-failed").mockResolvedValueOnce("tmpl-new"),
+      status: vi.fn((id: string) => Promise.resolve({ state: id === "tmpl-failed" ? "error" : "ready" })),
+    };
+    const service = new AliyunTemplateBuilder(db, build, () => api);
+    await expect(service.ensure()).resolves.toMatchObject({ templateId: "tmpl-old" });
+    const changed = new AliyunTemplateBuilder(db, { ...build, vpc: { ...build.vpc!, id: "vpc-other" } }, () => api);
+    await expect(changed.ensure()).rejects.toThrow(/tmpl-failed/);
+    await expect(service.ensure()).resolves.toMatchObject({ templateId: "tmpl-old" });
+    await expect(changed.ensure()).resolves.toMatchObject({ templateId: "tmpl-new" });
+  });
+});

@@ -2,7 +2,7 @@ import { Writable } from "node:stream";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli, type CliRuntime } from "../../src/cli/main.js";
 import { ConfigStore } from "../../src/config/store.js";
 import { parseConfig, type Config } from "../../src/config/schema.js";
@@ -91,9 +91,40 @@ describe("yzc CLI", () => {
   it("lists every required command in help", async () => {
     const result = await invoke(["--help"]);
     expect(result.exitCode).toBe(0);
-    for (const command of ["add", "rm", "ls", "inspect", "prepare", "snapshots", "resolve", "pin", "unpin", "gc", "run", "backends", "jobs", "logs", "doctor"]) {
+    for (const command of ["add", "rm", "ls", "inspect", "build", "prepare", "snapshots", "resolve", "pin", "unpin", "gc", "run", "backends", "jobs", "logs", "doctor"]) {
       expect(result.stdout).toContain(command);
     }
+  });
+
+  it("prints the managed template alias and ID when build finishes", async () => {
+    const result = await invoke(["build", "--backend", "aliyun", "--json"], (runtime) => {
+      const build = vi.spyOn(runtime.core, "buildTemplate");
+      build.mockImplementation(async (backend) => {
+        expect(backend).toBe("aliyun");
+        return { backend: "aliyun", alias: "2c8g", templateId: "tmpl-built" };
+      });
+    });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ backend: "aliyun", alias: "2c8g", templateId: "tmpl-built" });
+  });
+
+  it("builds all configured sizes in order and reports their IDs", async () => {
+    const buildTemplate = vi.fn(async (_signal: AbortSignal | undefined, size: string) => ({
+      alias: size, templateId: `tmpl-${size}`,
+    }));
+    const result = await invoke(["build", "--backend", "cloud", "--json"], (runtime, backend) => {
+      const declarations = parseConfig({ backends: { cloud: {
+        driver: "e2b", provider: "aliyun", build: { region: "cn-beijing", teamId: "team", sizes: ["1c1g", "1c2g"] },
+      } } });
+      runtime.core.config.backends.cloud = declarations.backends.cloud!;
+      Object.assign(backend, { buildTemplate });
+    });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ backend: "cloud", templates: [
+      { alias: "1c1g", templateId: "tmpl-1c1g" },
+      { alias: "1c2g", templateId: "tmpl-1c2g" },
+    ] });
+    expect(buildTemplate.mock.calls.map(([, size]) => size)).toEqual(["1c1g", "1c2g"]);
   });
 
   it("adds, lists, inspects and removes projects through real TOML updates", async () => {
@@ -125,7 +156,7 @@ describe("yzc CLI", () => {
       seedSnapshot()(runtime);
       backend.execHandler = (command) => ({
         exitCode: 0,
-        stdout: command.argv.includes("rev-parse") ? "a82f9c1\n" : command.argv[0] === "sh" ? "foreground" : "",
+        stdout: command.argv.includes("rev-parse") ? "a82f9c1\n" : command.argv[3] === "sh" ? "foreground" : "",
         stderr: "",
       });
     });
@@ -141,9 +172,9 @@ describe("yzc CLI", () => {
     const run = await invoke(["run", "app", "--", "exit", "23"], (runtime, backend) => {
       seedSnapshot()(runtime);
       backend.execHandler = (command) => ({
-        exitCode: command.argv[0] === "exit" ? 23 : 0,
+        exitCode: command.argv[3] === "exit" ? 23 : 0,
         stdout: command.argv.includes("rev-parse") ? "a82f9c1\n" : "",
-        stderr: command.argv[0] === "exit" ? "command-stderr\n" : "",
+        stderr: command.argv[3] === "exit" ? "command-stderr\n" : "",
       });
     });
     expect(run.exitCode).toBe(23);
@@ -193,6 +224,42 @@ describe("yzc CLI", () => {
     expect(result.exitCode).toBe(4);
     expect(result.stderr).toContain("Fix:");
     expect(result.stderr).not.toContain("real-canary");
+  });
+
+  it("resolves a referenced authorization before sandbox creation and checks it in doctor", async () => {
+    const secret = "YZC_TEST_NAMED_AUTHORIZATION";
+    const privateConfig = parseConfig({
+      ...config,
+      authorization: { gitlab: { host: "example.test", type: "gitlab", args: [`env:${secret}`] } },
+      projects: { app: { ...config.projects.app, trusted: true, authorizations: ["gitlab"] } },
+    });
+    await store.update((draft) => { Object.assign(draft, privateConfig); });
+    const missing = await invoke(["prepare", "app"]);
+    expect(missing.exitCode).toBe(4);
+    expect(missing.stderr).toContain(secret);
+
+    const prepared = await invoke(["prepare", "app"], (_runtime, backend) => {
+      const create = backend.create.bind(backend);
+      vi.spyOn(backend, "create").mockImplementation((template, options) => {
+        const encoded = Buffer.from("oauth2:fixture-token").toString("base64");
+        expect(options.network.headers["example.test"]).toEqual({ Authorization: `Basic ${encoded}` });
+        return create(template, options);
+      });
+    }, { [secret]: "fixture-token" });
+    expect(prepared.exitCode).toBe(0);
+
+    vi.stubEnv(secret, undefined);
+    try {
+      const doctor = await invoke(["doctor", "--json"], (runtime) => {
+        runtime.config.backends = {};
+      });
+      expect(doctor.exitCode).toBe(4);
+      expect(JSON.parse(doctor.stdout)).toContainEqual(expect.objectContaining({
+        name: "authorization.gitlab", status: "fail", message: expect.stringContaining(secret),
+      }));
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("returns usage exit code 2 for invalid commands", async () => {

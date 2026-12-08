@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { NetworkProfile } from "../../src/config/schema.js";
+import { parseConfig, type NetworkProfile } from "../../src/config/schema.js";
 import { redact, resolveSecret, safeErrorMessage } from "../../src/network/secrets.js";
-import { resolveNetworkProfile } from "../../src/network/profiles.js";
+import { networkSecretValues, resolveNetworkProfile } from "../../src/network/profiles.js";
 import { compileNetworkProfile as compileGondolinNetwork } from "../../src/backends/gondolin/network.js";
 
 function compileNetworkProfile(profile: NetworkProfile, env: Record<string, string>) {
@@ -104,5 +104,52 @@ describe("compileNetworkProfile", () => {
 
   it("fails before VM creation when any secret is missing", () => {
     expect(() => compileNetworkProfile(profile(), {})).toThrow(/GIT_TOKEN/);
+  });
+});
+
+describe("authorization recipes", () => {
+  it("resolves GitLab, GitHub, Basic Auth and custom headers from host secrets", () => {
+    const config = parseConfig({
+      "network-profiles": { gitlab: { authorization: [
+        { host: "GIT.EXAMPLE.TEST", type: "gitlab", args: ["env:GITLAB_PAT"] },
+        { host: "github.com", type: "github", args: ["env:GITHUB_PAT"] },
+        { host: "nexus.example.test", type: "basic_auth", args: ["reader", "env:NEXUS_PASSWORD"] },
+        { host: "GIT.EXAMPLE.TEST", type: "header", args: ["X-Api-Key", "env:API_KEY"] },
+      ] } },
+    });
+    const resolved = resolveNetworkProfile(config["network-profiles"].gitlab!, {
+      GITLAB_PAT: "gitlab-pat", GITHUB_PAT: "github-pat", NEXUS_PASSWORD: "pass", API_KEY: "key",
+    });
+    const gitlab = Buffer.from("oauth2:gitlab-pat").toString("base64");
+    const github = Buffer.from("x-access-token:github-pat").toString("base64");
+    const nexus = Buffer.from("reader:pass").toString("base64");
+    expect(resolved.headers["git.example.test"]).toEqual({ Authorization: `Basic ${gitlab}`, "X-Api-Key": "key" });
+    expect(resolved.headers["github.com"]).toEqual({ Authorization: `Basic ${github}` });
+    expect(resolved.headers["nexus.example.test"]).toEqual({ Authorization: `Basic ${nexus}` });
+    expect(networkSecretValues(resolved)).toEqual(expect.arrayContaining(["gitlab-pat", "github-pat", gitlab, github, "key"]));
+    expect(resolved).not.toHaveProperty("authorization");
+  });
+
+  it("requires trust and rejects duplicate Authorization for the same host", () => {
+    const authorization = [{ host: "git.example.test", type: "basic_auth", args: ["oauth2", "env:GITLAB_PAT"] }];
+    expect(() => parseConfig({
+      "network-profiles": { git: { authorization } },
+      projects: { app: { repository: "https://git.example.test/app.git", network: "git" } },
+    })).toThrow(/trusted/i);
+    expect(() => parseConfig({
+      "network-profiles": { git: { authorization, headers: { "git.example.test": { authorization: "env:OTHER" } } } },
+    })).toThrow(/duplicate/i);
+  });
+
+  it("checks custom header names, secret references and case-insensitive conflicts", () => {
+    const entry = { host: "git.example.test", type: "header" };
+    const profile = (args: string[]) => ({
+      "network-profiles": { git: {
+        authorization: [{ ...entry, args }], headers: { [entry.host]: { "X-API-KEY": "env:OTHER" } },
+      } },
+    });
+    expect(() => parseConfig(profile(["x-api-key", "env:KEY"]))).toThrow(/duplicate x-api-key/i);
+    expect(() => parseConfig(profile(["Invalid Header", "env:KEY"]))).toThrow(/invalid header name/i);
+    expect(() => parseConfig(profile(["Other", "literal"]))).toThrow(/env:/i);
   });
 });

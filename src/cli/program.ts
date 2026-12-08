@@ -101,6 +101,14 @@ export async function runCli(
     output.data({ id: project, ...value });
   });
 
+  program.command("build")
+    .description("build a new version of each configured Aliyun sandbox template size")
+    .option("--backend <backend>", "backend ID")
+    .action(async (commandOptions: { backend?: string }) => {
+      const current = await getRuntime(program.opts());
+      output.data(await current.core.buildTemplate(commandOptions.backend));
+    });
+
   program.command("prepare [project]")
     .option("--all", "prepare every enabled project")
     .option("--clean", "rebuild from the base template")
@@ -202,7 +210,7 @@ export async function runCli(
 
   program.command("backends").action(async () => {
     const current = await getRuntime(program.opts());
-    const registry = new BackendRegistry(current.config, current.paths.snapshotsDir);
+    const registry = new BackendRegistry(current.config, current.paths.snapshotsDir, current.db);
     output.data(Object.entries(current.config.backends).map(([id, spec]) => ({
       id, ...spec, capabilities: registry.get(id).capabilities(),
     })));
@@ -221,7 +229,7 @@ export async function runCli(
 
   program.command("doctor").action(async () => {
     const current = await getRuntime(program.opts());
-    const registry = new BackendRegistry(current.config, current.paths.snapshotsDir);
+    const registry = new BackendRegistry(current.config, current.paths.snapshotsDir, current.db);
     const checks = await runDoctor({
       config: current.config,
       db: current.db,

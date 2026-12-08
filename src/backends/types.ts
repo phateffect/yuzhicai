@@ -1,4 +1,4 @@
-import type { NetworkProfile } from "../config/schema.js";
+import type { ResolvedNetworkProfile } from "../network/profiles.js";
 
 export interface BackendCapabilities {
   nativeSnapshot: boolean;
@@ -18,12 +18,15 @@ export interface BackendCapabilities {
 
 export interface SandboxOptions {
   /** Header values are resolved on the host and are only for provider egress. */
-  network: NetworkProfile;
+  network: ResolvedNetworkProfile;
+  env?: Record<string, string>;
   sessionLabel?: string;
+  signal?: AbortSignal;
 }
 
 export interface SandboxRef {
   id: string;
+  templateRef?: string;
 }
 
 export interface SnapshotRef {
@@ -36,7 +39,9 @@ export interface SavedSnapshot extends SnapshotRef {
 
 export interface Command {
   argv: string[];
+  label?: string;
   cwd?: string;
+  env?: Record<string, string>;
   signal?: AbortSignal;
   stdin?: NodeJS.ReadableStream;
   stdout?: NodeJS.WritableStream;
@@ -59,6 +64,7 @@ export interface ExecResult {
 export interface Backend {
   capabilities(): BackendCapabilities;
   doctor?(): Promise<BackendDoctorCheck[]>;
+  buildTemplate?(signal?: AbortSignal, size?: string): Promise<{ alias: string; templateId: string }>;
   create(template: string, options: SandboxOptions): Promise<SandboxRef>;
   restore(snapshot: SnapshotRef, options: SandboxOptions): Promise<SandboxRef>;
   exec(sandbox: SandboxRef, command: Command): Promise<ExecResult>;

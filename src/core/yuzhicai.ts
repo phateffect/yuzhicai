@@ -14,6 +14,7 @@ import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.
 import { safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 import { PrepareEngine, type PrepareOptions } from "../prepare/engine.js";
 import { workspaceCommands } from "../prepare/commands.js";
+import { projectEnvironment, shellInitialization } from "../prepare/environment.js";
 import { SnapshotService, type GCOptions, type GCResult } from "../snapshots/service.js";
 import type { SandboxDescriptor, SnapshotDescriptor } from "./descriptors.js";
 import { ProviderError, UnsupportedCapabilityError, YuzhicaiError } from "./errors.js";
@@ -70,6 +71,7 @@ interface PreparedEnvironment {
   releaseRestore: () => void;
   logger: JobLogger;
   secretValues: string[];
+  env: Record<string, string>;
 }
 
 export class Yuzhicai {
@@ -80,7 +82,7 @@ export class Yuzhicai {
     if (options.backend) {
       this.#backend = options.backend;
     } else {
-      const registry = new BackendRegistry(options.config, options.snapshotsDir, options.env);
+      const registry = new BackendRegistry(options.config, options.snapshotsDir, options.db, options.env);
       this.#backend = (id) => registry.get(id);
     }
   }
@@ -100,6 +102,21 @@ export class Yuzhicai {
     this.options.config = await this.options.store.update((config) => {
       delete config.projects[id];
     });
+  }
+
+  async buildTemplate(backendId = this.options.config.defaults.backend) {
+    const spec = backendId && this.options.config.backends[backendId];
+    if (!backendId || !spec) {
+      throw new YuzhicaiError("Select a configured backend with --backend or defaults.backend", 2);
+    }
+    const backend = this.#backend(backendId);
+    if (!backend.buildTemplate) throw new UnsupportedCapabilityError("This backend does not build templates.");
+    const sizes = spec.driver === "e2b" ? spec.build?.sizes : undefined;
+    if (!sizes) return { backend: backendId, ...await backend.buildTemplate(this.options.signal) };
+
+    const templates = [];
+    for (const size of sizes) templates.push(await backend.buildTemplate(this.options.signal, size));
+    return { backend: backendId, templates };
   }
 
   async prepare(projectId: string, options: ProjectOptions & PrepareOptions = {}): Promise<SnapshotDescriptor> {
@@ -201,8 +218,9 @@ export class Yuzhicai {
     const { descriptor, jobId, lease } = environment;
     try {
       const result = await this.#executeCommand(environment.backend, environment.sandbox, {
-        argv: options.command,
+        argv: ["mise", "exec", "--", ...options.command],
         cwd: descriptor.workspace,
+        env: environment.env,
         ...(options.stdin ? { stdin: options.stdin } : {}),
         ...(options.stdout ? { stdout: options.stdout } : {}),
         ...(options.stderr ? { stderr: options.stderr } : {}),
@@ -271,6 +289,7 @@ export class Yuzhicai {
     if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${options.project}`, 2, "Enable the project in config.toml.");
     const profile = projectNetworkProfile(this.options.config, options.project, options.network);
     const network = resolveNetworkProfile(profile, this.options.env);
+    const env = projectEnvironment(project, network);
     const secretValues = networkSecretValues(network);
     const backend = this.#backend(backendId);
     let snapshot: SnapshotDescriptor;
@@ -304,17 +323,21 @@ export class Yuzhicai {
       });
       jobCreated = true;
       const logger = new JobLogger(this.options.jobsDir, jobId, secretValues);
-      sandbox = await backend.restore({ ref: snapshot.snapshotRef }, { network, sessionLabel: `yzc-run-${jobId}` });
+      sandbox = await backend.restore({ ref: snapshot.snapshotRef }, {
+        network, env, sessionLabel: `yzc-run-${jobId}`,
+        ...(this.options.signal ? { signal: this.options.signal } : {}),
+      });
       managedId = registerManagedSandbox(this.options.db, {
         id: randomUUID(), backendId, providerSandboxRef: sandbox.id, jobId, status: "preparing",
         createdAt: new Date().toISOString(), expiresAt: null,
         metadata: JSON.stringify({ snapshotId: snapshot.id, snapshotRef: snapshot.snapshotRef }),
       }).id;
-      for (const command of workspaceCommands(project, { clone: false, ...(options.ref ? { ref: options.ref } : {}) })) {
-        await this.#executeRun(backend, sandbox, command, jobId, lease, logger);
+      for (const command of workspaceCommands(project, { clone: false, ...(options.ref ? { ref: options.ref } : {}) }, this.options.config.backends[backendId]!.driver === "e2b" && secretValues.length > 0)) {
+        await this.#executeRun(backend, sandbox, { ...command, env }, jobId, lease, logger);
       }
+      await this.#executeRun(backend, sandbox, shellInitialization(project, env), jobId, lease, logger);
       const commitResult = await this.#executeRun(backend, sandbox, {
-        argv: ["git", "rev-parse", "HEAD"], cwd: project.workspace!,
+        argv: ["git", "rev-parse", "HEAD"], cwd: project.workspace!, env,
       }, jobId, lease, logger);
       const descriptor: SandboxDescriptor = {
         project: options.project, backend: backendId, driver: this.options.config.backends[backendId]!.driver,
@@ -327,7 +350,7 @@ export class Yuzhicai {
       }).immediate(managedId);
       initialized = true;
       return {
-        backend, sandbox, descriptor, jobId, managedId, lease, releaseRestore, logger, secretValues,
+        backend, sandbox, descriptor, jobId, managedId, lease, releaseRestore, logger, secretValues, env,
       };
     } catch (error) {
       const message = safeErrorMessage(error, secretValues);
@@ -396,7 +419,7 @@ export class Yuzhicai {
 
   async #executeCommand(backend: Backend, sandbox: SandboxRef, command: Command, jobId: string, lease: LeaseInput, logger: JobLogger) {
     if (this.options.signal?.aborted) throw new YuzhicaiError("Run cancelled", 130, "Retry when ready.");
-    const step = command.argv.join(" ");
+    const step = command.label ?? command.argv.join(" ");
     updateJob(this.options.db, jobId, { currentStep: step });
     if (!renewLease(this.options.db, lease)) throw new Error("Restore lease lost");
     await logger.step(step);

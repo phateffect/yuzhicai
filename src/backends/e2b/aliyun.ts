@@ -1,9 +1,19 @@
 import { Writable } from "node:stream";
-import { CommandExitError, NotFoundError, Sandbox, type CommandStartOpts, type SandboxOpts } from "e2b";
+import { CommandExitError, NotFoundError, Sandbox, type CommandStartOpts, type SandboxNetworkUpdate, type SandboxOpts } from "e2b";
+import type { AliyunTemplateBuilder, BuiltTemplate } from "./template.js";
 import type { AliyunBackendSpec } from "../../config/schema.js";
 import { ProviderError, UnsupportedCapabilityError } from "../../core/errors.js";
+import { networkSecretValues } from "../../network/profiles.js";
 import { redact, resolveSecret, safeErrorMessage, type SecretEnvironment } from "../../network/secrets.js";
 import type { Backend, BackendCapabilities, BackendDoctorCheck, Command, ExecResult, SandboxOptions, SandboxRef, SavedSnapshot, SnapshotRef } from "../types.js";
+
+type NetworkOptions = Pick<SandboxOpts, "allowInternetAccess" | "network">;
+
+interface AttachedSandbox {
+  sandbox: Sandbox;
+  secretValues: string[];
+  snapshotNetwork?: SandboxNetworkUpdate;
+}
 
 type Connection = { domain: string; apiUrl: string; apiKey: string };
 
@@ -22,12 +32,13 @@ const defaultSdk: AliyunSdk = {
 const snapshotLifetimeMs = 7 * 24 * 60 * 60_000;
 
 export class AliyunE2BDriver implements Backend {
-  readonly #sandboxes = new Map<string, Sandbox>();
+  readonly #sandboxes = new Map<string, AttachedSandbox>();
 
   constructor(
     private readonly config: AliyunBackendSpec,
     private readonly env: SecretEnvironment = process.env,
     private readonly sdk: AliyunSdk = defaultSdk,
+    private readonly builder?: Pick<AliyunTemplateBuilder, "ensure">,
   ) {}
 
   capabilities(): BackendCapabilities {
@@ -36,8 +47,8 @@ export class AliyunE2BDriver implements Backend {
       snapshotExpiration: true,
       concurrentSnapshotRestoration: null,
       snapshotDeletion: true,
-      nativeHttpEgressHeaderReplacement: false,
-      hostNetworkPolicy: false,
+      nativeHttpEgressHeaderReplacement: this.env.E2B_DOMAIN?.trim().endsWith(".sandbox.aliyuncs.com") === true,
+      hostNetworkPolicy: Boolean(this.config.build?.vpc),
       pathNetworkPolicy: false,
       sandboxReconnection: null,
       sandboxLifetimeIndependentOfClient: null,
@@ -57,28 +68,89 @@ export class AliyunE2BDriver implements Backend {
     }];
   }
 
-  async create(template: string, options: SandboxOptions): Promise<SandboxRef> {
-    const profile = options.network;
-    if (profile.allowed !== undefined || profile.denied.length || profile.allowedInternal?.length
-      || Object.keys(profile.headers).length || Object.keys(profile.paths).length) {
-      throw new UnsupportedCapabilityError("Aliyun E2B currently requires a public network profile without rules.");
-    }
+  buildTemplate(signal?: AbortSignal, size?: string): Promise<BuiltTemplate> {
+    return this.#templateBuilder().ensure(signal, size, { rebuild: true });
+  }
 
-    return this.#call(async (connection) => {
-      const sandbox = await this.sdk.create(template, {
-        ...connection,
-        timeoutMs: this.config.timeoutMs,
-        allowInternetAccess: true,
-        network: { allowPublicTraffic: false },
-        ...(options.sessionLabel ? { metadata: { yuzhicaiSession: options.sessionLabel } } : {}),
-      });
-      this.#sandboxes.set(sandbox.sandboxId, sandbox);
-      return { id: sandbox.sandboxId };
-    });
+  #templateBuilder() {
+    if (!this.builder) throw new UnsupportedCapabilityError("Declare an Aliyun template build for this backend.");
+    return this.builder;
+  }
+
+  async create(template: string, options: SandboxOptions): Promise<SandboxRef> {
+    const network = this.#networkOptions(options);
+    this.#connection();
+    const built = this.config.build ? await this.#templateBuilder().ensure(options.signal) : undefined;
+    const ref = await this.#start(built?.templateId ?? template, options, network);
+    return built ? { ...ref, templateRef: built.templateId } : ref;
   }
 
   restore(snapshot: SnapshotRef, options: SandboxOptions): Promise<SandboxRef> {
-    return this.create(snapshot.ref, options);
+    // Snapshot restores cannot override Aliyun's startup env. Exec supplies the current project env.
+    const { env: _env, ...restoreOptions } = options;
+    return this.#start(snapshot.ref, restoreOptions, this.#networkOptions(restoreOptions));
+  }
+
+  async #start(template: string, options: SandboxOptions, network: NetworkOptions): Promise<SandboxRef> {
+    const secretValues = networkSecretValues(options.network);
+    return this.#call(async (connection) => {
+      const sandbox = await this.sdk.create(template, {
+        ...connection,
+        ...network,
+        timeoutMs: this.config.timeoutMs,
+        ...(options.env ? { envs: options.env } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.sessionLabel ? { metadata: { yuzhicaiSession: options.sessionLabel } } : {}),
+      });
+      const snapshotNetwork: SandboxNetworkUpdate = {
+        allowInternetAccess: network.allowInternetAccess ?? true,
+        ...(network.network?.allowOut !== undefined ? { allowOut: network.network.allowOut } : {}),
+        ...(network.network?.denyOut !== undefined ? { denyOut: network.network.denyOut } : {}),
+        rules: {},
+      };
+      this.#sandboxes.set(sandbox.sandboxId, {
+        sandbox,
+        secretValues,
+        ...(network.network?.rules ? { snapshotNetwork } : {}),
+      });
+      return { id: sandbox.sandboxId };
+    }, undefined, secretValues);
+  }
+
+  #networkOptions(options: SandboxOptions): NetworkOptions {
+    const profile = options.network;
+    if (Object.keys(profile.paths).length) {
+      throw new UnsupportedCapabilityError("Aliyun E2B cannot apply path rules in this network profile.");
+    }
+    const hosts = Object.entries(profile.headers).filter(([, headers]) => Object.keys(headers).length > 0);
+    if (hosts.length && !this.capabilities().nativeHttpEgressHeaderReplacement) {
+      throw new UnsupportedCapabilityError("Aliyun Header injection requires an Agent Sandbox endpoint.");
+    }
+    const rulePort = this.config.headerInjection === "host" ? "" : ":443";
+    const ingressAndTransforms: NetworkOptions["network"] = {
+      allowPublicTraffic: false,
+      ...(hosts.length ? { rules: Object.fromEntries(hosts.map(([host, headers]) => [
+        host + rulePort, [{ transform: { headers } }],
+      ])) } : {}),
+    };
+    if (this.config.build?.vpc) {
+      const allowed = profile.allowed ?? profile.allowedInternal;
+      if (!allowed) {
+        // The template governs the platform's public route. SDK-level default-deny also blocks VPC access.
+        return {
+          network: {
+            ...ingressAndTransforms,
+            ...(profile.denied.length ? { denyOut: profile.denied } : {}),
+          },
+        };
+      }
+      const allowOut = [...new Set(allowed)].filter((host) => !profile.denied.includes(host));
+      return { allowInternetAccess: false, network: { ...ingressAndTransforms, allowOut } };
+    }
+    if (profile.allowed !== undefined || profile.denied.length || profile.allowedInternal?.length) {
+      throw new UnsupportedCapabilityError("Aliyun E2B without a managed VPC template cannot apply host allow or deny lists on this template.");
+    }
+    return { allowInternetAccess: this.config.build?.internetAccess ?? true, network: ingressAndTransforms };
   }
 
   async exec(ref: SandboxRef, command: Command): Promise<ExecResult> {
@@ -86,18 +158,21 @@ export class AliyunE2BDriver implements Backend {
     if (!command.argv.length || command.argv.some((arg) => arg.includes("\0"))) throw new Error("Invalid command arguments");
     const argv = command.argv.map((arg) => "'" + arg.replaceAll("'", "'\"'\"'") + "'");
     const shell = `exec env -- ${argv.join(" ")}`;
+    const { sandbox, secretValues } = this.#sandbox(ref);
     return this.#call(async ({ apiKey }) => {
+      const sensitive = [apiKey, ...secretValues];
       const options: CommandStartOpts = {
         timeoutMs: 0,
         ...(command.cwd ? { cwd: command.cwd } : {}),
+        ...(command.env ? { envs: command.env } : {}),
         ...(command.signal ? { signal: command.signal } : {}),
-        ...(command.stdout ? { onStdout: (chunk) => { command.stdout!.write(redact(chunk, [apiKey])); } } : {}),
-        ...(command.stderr ? { onStderr: (chunk) => { command.stderr!.write(redact(chunk, [apiKey])); } } : {}),
+        ...(command.stdout ? { onStdout: (chunk) => { command.stdout!.write(redact(chunk, sensitive)); } } : {}),
+        ...(command.stderr ? { onStderr: (chunk) => { command.stderr!.write(redact(chunk, sensitive)); } } : {}),
       };
       const output = ({ exitCode, stdout, stderr }: ExecResult): ExecResult => ({
-        exitCode, stdout: redact(stdout, [apiKey]), stderr: redact(stderr, [apiKey]),
+        exitCode, stdout: redact(stdout, sensitive), stderr: redact(stderr, sensitive),
       });
-      const commands = this.#sandbox(ref).commands;
+      const commands = sandbox.commands;
       try {
         if (!command.stdin) return output(await commands.run(shell, { ...options, background: false }));
         const handle = await commands.run(shell, { ...options, stdin: true, background: true });
@@ -125,20 +200,25 @@ export class AliyunE2BDriver implements Backend {
         }
         throw error;
       }
-    });
+    }, undefined, secretValues);
   }
 
   async snapshot(ref: SandboxRef, id: string): Promise<SavedSnapshot> {
-    const expiresAt = new Date(Date.now() + snapshotLifetimeMs).toISOString();
+    const attachment = this.#sandbox(ref);
     return this.#call(async () => {
-      const snapshot = await this.#sandbox(ref).createSnapshot({ name: `yzc-${id}`, requestTimeoutMs: 120_000 });
+      if (attachment.snapshotNetwork) {
+        await attachment.sandbox.updateNetwork(attachment.snapshotNetwork);
+        delete attachment.snapshotNetwork;
+      }
+      const expiresAt = new Date(Date.now() + snapshotLifetimeMs).toISOString();
+      const snapshot = await attachment.sandbox.createSnapshot({ name: `yzc-${id}`, requestTimeoutMs: 120_000 });
       if (!snapshot.snapshotId) throw new Error("Aliyun E2B did not return a snapshot ID");
       return { ref: snapshot.snapshotId, expiresAt };
-    });
+    }, undefined, attachment.secretValues);
   }
 
   async destroy(ref: SandboxRef): Promise<void> {
-    await this.#call(async (connection) => { await this.sdk.kill(ref.id, connection); }, true);
+    await this.#call(async (connection) => { await this.sdk.kill(ref.id, connection); }, true, this.#sandboxes.get(ref.id)?.secretValues);
     this.#sandboxes.delete(ref.id);
   }
 
@@ -146,7 +226,7 @@ export class AliyunE2BDriver implements Backend {
     await this.#call(async (connection) => { await this.sdk.deleteSnapshot(snapshot.ref, connection); }, true);
   }
 
-  #sandbox(ref: SandboxRef): Sandbox {
+  #sandbox(ref: SandboxRef): AttachedSandbox {
     const sandbox = this.#sandboxes.get(ref.id);
     if (!sandbox) throw new Error(`Aliyun sandbox is not attached: ${ref.id}`);
     return sandbox;
@@ -159,18 +239,24 @@ export class AliyunE2BDriver implements Backend {
       || apiUrl !== `https://api.${domain}`) {
       throw new Error("Configure a matching Aliyun E2B endpoint pair using E2B_API_URL and E2B_DOMAIN.");
     }
+    if (this.config.build) {
+      const { region } = this.config.build;
+      if (domain !== `${region}.sandbox.aliyuncs.com` && domain !== `${region}-vpc.sandbox.aliyuncs.com`) {
+        throw new Error("Use the Agent Sandbox E2B endpoint matching the managed template region.");
+      }
+    }
     return { domain, apiUrl, apiKey: resolveSecret(this.config.apiKey, this.env) };
   }
 
-  async #call<T>(operation: (connection: Connection) => Promise<T>): Promise<T>;
-  async #call(operation: (connection: Connection) => Promise<void>, ignoreMissing: true): Promise<void>;
-  async #call<T>(operation: (connection: Connection) => Promise<T>, ignoreMissing?: true) {
+  async #call<T>(operation: (connection: Connection) => Promise<T>, ignoreMissing?: undefined, secrets?: readonly string[]): Promise<T>;
+  async #call(operation: (connection: Connection) => Promise<void>, ignoreMissing: true, secrets?: readonly string[]): Promise<void>;
+  async #call<T>(operation: (connection: Connection) => Promise<T>, ignoreMissing?: true, secrets: readonly string[] = []) {
     const connection = this.#connection();
     try {
       return await operation(connection);
     } catch (error) {
       if (ignoreMissing && error instanceof NotFoundError) return;
-      throw new ProviderError(safeErrorMessage(error, [connection.apiKey]));
+      throw new ProviderError(safeErrorMessage(error, [connection.apiKey, ...secrets]));
     }
   }
 }

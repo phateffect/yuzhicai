@@ -181,7 +181,7 @@ yuzhicai 引用 Template，不负责构建或发布 Template。
 
 声明 Sandbox 可以访问的网络资源，以及由 Backend 出站代理注入的 HTTP Header。
 
-Network Profile 与 Snapshot 独立管理。
+Network Profile 与 Snapshot 独立管理。项目可以独立引用命名认证。项目和默认配置都未设置 Network Profile 时，后端采用默认网络策略。
 
 ### 6.5 Snapshot
 
@@ -397,6 +397,8 @@ mise run prepare
 
 yuzhicai 不理解这些操作的内部语义。
 
+`[projects.<id>.env]` 为预热和运行声明非机密环境变量，包括 Git 和 mise。`NO_PROXY` 和 `no_proxy` 统一使用回环地址、用户配置与生效的 Header 注入主机的并集。`yzc run` 通过 `mise exec` 启动命令。预热将非机密环境与 mise 初始化写入快照中的用户 shell 配置。真实凭证由后端出站代理注入。
+
 ### 9.3 Prepare Contract
 
 prepare 必须：
@@ -496,7 +498,7 @@ Read-only 是强制接入协议，而不是 yuzhicai 能够独立保证的上游
 - Runtime Credentials。
 - Package Manager Credentials。
 
-所有认证统一通过 Network Profile 表达。
+命名认证与选中的 Network Profile 合并后，由同一出站代理执行。
 
 例如：
 
@@ -520,7 +522,21 @@ Header 值可以是：
 - Bearer Token。
 - 自定义认证 Header。
 
-yuzhicai 不需要理解具体认证格式。
+`headers` 从环境变量读取完整的 Header 值。控制面也可以生成常见的认证 Header。
+
+```toml
+[authorization.gitlab]
+host = "git.example.com"
+type = "gitlab"
+args = ["env:GITLAB_PAT"]
+
+[projects.kt-mixer]
+repository = "https://git.example.com/team/kt-mixer.git"
+authorizations = ["gitlab"]
+trusted = true
+```
+
+`gitlab` 和 `github` 接受一个 Token 引用，用于 Git HTTPS 认证。`basic_auth` 接受用户名和密码引用。`header` 接受任意合法 Header 名称及其完整值的引用。多个项目可以引用同一个命名认证。选用 Network Profile 时，合并且校验该 Profile 的内联认证、原始 Header 和项目的引用。内联规则或项目引用与同一主机的已有 Header 冲突时拒绝配置，Header 名称比较忽略大小写。运行时指定的 Network Profile 仍与项目的认证引用合并。
 
 ### 10.5 Secret Resolution
 
@@ -557,7 +573,7 @@ Network Profile 可以包含：
 - Header replacement rules。
 - Allowed destinations。
 - Denied destinations。
-- `allowedInternal`：显式允许解析到内网地址的精确 host；默认仍阻断内网地址。
+- `allowedInternal`：Gondolin 用它显式放行解析到内网地址的精确 host，默认阻断内网地址。阿里云托管 VPC 模板可使用空 Profile，由 VPC 和模板管控出网。
 - Path restrictions（Backend 支持时）。
 
 默认不使用宽泛的域名通配符。
@@ -1023,6 +1039,8 @@ yzc inspect kt-mixer
 
 ### 15.2 Prepare
 
+`yzc build [--backend <id>]` 可显式构建并等待阿里云托管模板。
+
 ```bash
 yzc prepare kt-mixer
 yzc prepare kt-mixer --clean
@@ -1482,7 +1500,7 @@ yuzhicai/
 
 ### P3 — Cloud Backends
 
-当前优先接入阿里云 E2B，使用 TOML 中的 `driver = "e2b"` 与 `provider = "aliyun"`，通过环境变量提供 API Key 和端点。首版仅接收空的 public 网络 Profile，覆盖第二代沙箱的 prepare、快照恢复、前台命令和 GC。快照需要 Team 开通权限。私有凭证注入、细粒度网络规则、PTY、原生 Handle 和 Detached Run 等待独立验证。Gondolin 保留为显式本地后端。
+当前优先接入阿里云 E2B，使用 TOML 中的 `driver = "e2b"` 与 `provider = "aliyun"`，通过环境变量提供 API Key 和端点。覆盖第二代沙箱的 prepare、快照恢复、前台命令和 GC。快照需要 Team 开通权限。`backends.<id>.build` 可声明地域、Team、CPU、内存和可选 VPC。使用 `sizes` 列表时，显式 build 依次构建全部规格，prepare 默认使用第一项。`build.env` 仅在模板安装工具时生效，值为非机密字面量。显式 build 创建新版本或等待同配置的在建版本。冷启动 prepare 优先复用匹配的模板，配置或 VPC 变化时按需构建。模板 OpenAPI 使用显式配置的 RAM 凭证环境变量。本地别名由资源规格生成，如 `2c8g`。阿里云模板名格式为 `yuzhi-<规格>-YYYY-MM-DD-<序号>`，日期使用 Asia/Shanghai，同地域、Team、规格和日期下序号从 1 开始递增。新模板就绪后才更新 SQLite 中的模板 ID。托管 VPC 模板可使用空 Profile，由 VPC 路由、安全组和模板配置控制出网。配置了可选的主机规则时，create 和 restore 会应用这些规则。Agent Sandbox 端点默认将主机 Header 规则应用到 HTTPS 443 端口。若后端显式配置 headerInjection = "host"，规则匹配该主机的 HTTPS 443 和明文 HTTP 80。保存快照前清除注入规则，恢复时重新解析并注入。需要在真实 Provider 环境验证私有 Git clone 和凭证隔离。路径过滤、PTY、原生 Handle 和 Detached Run 等待独立验证。Gondolin 保留为显式本地后端。
 
 实现：
 

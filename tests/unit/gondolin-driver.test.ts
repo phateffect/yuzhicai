@@ -94,9 +94,10 @@ describe("GondolinDriver", () => {
     const double = sdkDouble();
     const driver = new GondolinDriver(config(), "/state", double.sdk);
     const sandbox = await driver.create("template", { network: network() });
-    await driver.exec(sandbox, { argv: ["git", "checkout", "feature/a;echo unsafe"], cwd: "/workspace/app" });
+    const env = { NO_PROXY: "git.example.test" };
+    await driver.exec(sandbox, { argv: ["git", "checkout", "feature/a;echo unsafe"], cwd: "/workspace/app", env });
     expect(double.activeVm.calls).toContainEqual([
-      "exec", ["/usr/bin/env", "git", "checkout", "feature/a;echo unsafe"], { cwd: "/workspace/app" },
+      "exec", ["/usr/bin/env", "git", "checkout", "feature/a;echo unsafe"], { cwd: "/workspace/app", env },
     ]);
   });
 

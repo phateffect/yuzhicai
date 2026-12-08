@@ -66,4 +66,14 @@ export const managedSandboxes = sqliteTable("managed_sandboxes", {
   index("managed_sandboxes_status_idx").on(table.status),
 ]);
 
-export const schema = { snapshots, snapshotHeads, jobs, resourceLeases, managedSandboxes };
+export const aliyunTemplates = sqliteTable("aliyun_templates", {
+  region: text("region").notNull(),
+  teamId: text("team_id").notNull(),
+  alias: text("alias").notNull(),
+  fingerprint: text("fingerprint").notNull(),
+  templateId: text("template_id").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.region, table.teamId, table.alias] }),
+]);
+
+export const schema = { snapshots, snapshotHeads, jobs, resourceLeases, managedSandboxes, aliyunTemplates };

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { templateFingerprint } from "../backends/e2b/template.js";
 import type { BackendSpec, ProjectSpec } from "../config/schema.js";
 import type { AppDatabase } from "../db/database.js";
 import { getSnapshot, getSnapshotHead, type Snapshot } from "../db/snapshots.js";
@@ -6,7 +7,7 @@ import { getSnapshot, getSnapshotHead, type Snapshot } from "../db/snapshots.js"
 export function snapshotSource(project: ProjectSpec, backend: BackendSpec): string {
   return createHash("sha256").update(JSON.stringify([
     project.repository, project.workspace, project.branch, project.trusted, backend.driver, backend.template,
-    ...(backend.driver === "e2b" ? [backend.provider] : []),
+    ...(backend.driver === "e2b" ? [backend.provider, ...(backend.build ? [templateFingerprint(backend.build)] : [])] : []),
   ])).digest("hex");
 }
 

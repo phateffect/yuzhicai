@@ -62,12 +62,54 @@ describe("resolvePaths", () => {
   });
 });
 
+it("keeps managed aliases derived after TOML updates", async () => {
+  const store = new ConfigStore(join(await temporaryDirectory(), "config.toml"));
+  const config = parseConfig({
+    backends: { cloud: { driver: "e2b", provider: "aliyun", build: { region: "cn-beijing", teamId: "team", cpu: 1, memoryGiB: 1 } } },
+  });
+  await store.update((draft) => { Object.assign(draft, config); });
+  expect((await store.load()).backends.cloud?.template).toBe("1c1g");
+  expect(await readFile(store.configFile, "utf8")).not.toContain('template =');
+  const updated = await store.update((draft) => {
+    const spec = draft.backends.cloud;
+    if (spec?.driver !== "e2b" || !spec.build) throw new Error("Expected managed E2B");
+    spec.build.cpu = 2;
+    spec.build.memoryGiB = 8;
+  });
+  expect(updated.backends.cloud?.template).toBe("2c8g");
+});
+
+it("round-trips a list of managed sizes without serializing derived resources", async () => {
+  const store = new ConfigStore(join(await temporaryDirectory(), "config.toml"));
+  const config = parseConfig({
+    backends: { cloud: { driver: "e2b", provider: "aliyun", build: {
+      region: "cn-beijing", teamId: "team", sizes: ["1c1g", "1c2g"], env: { MISE_LOG_LEVEL: "debug" },
+    } } },
+  });
+  await store.update((draft) => { Object.assign(draft, config); });
+  expect(await store.load()).toEqual(config);
+  const source = await readFile(store.configFile, "utf8");
+  expect(source).toContain("sizes =");
+  expect(source).not.toMatch(/^cpu =|^memoryGiB =/m);
+});
+
 describe("parseConfig", () => {
   it("parses defaults and preserves secret references", () => {
     const config = configWithPrivateProfile();
     expect(config.backends.local).toMatchObject({ vmm: "krun", concurrency: 3, memory: "2G", cpus: 2 });
     expect(config.projects.app).toMatchObject({ workspace: "/workspace/app", enabled: true, trusted: true });
     expect(config["network-profiles"].company?.headers["git.example.test"]?.Authorization).toBe("env:GIT_READONLY_AUTH");
+  });
+
+  it.each([
+    { sizes: ["1c1g", "1c1g"] },
+    { sizes: ["01c1g"] },
+    { sizes: ["1c1g"], cpu: 1, memoryGiB: 1 },
+    { sizes: ["1c1g"], env: { TOKEN: "env:BUILD_TOKEN" } },
+  ])("rejects an invalid Aliyun template build declaration %#", (build) => {
+    expect(() => parseConfig({ backends: { cloud: {
+      driver: "e2b", provider: "aliyun", build: { region: "cn-beijing", teamId: "team", ...build },
+    } } })).toThrow();
   });
 
   it("supports QEMU as an explicit Gondolin VMM", () => {
@@ -115,6 +157,30 @@ describe("parseConfig", () => {
     })).toThrow(/trusted/i);
   });
 
+  it("validates named authorization references and trust at config load", () => {
+    const shared = { authorization: { gitlab: { host: "git.example.test", type: "gitlab", args: ["env:PAT"] } } };
+    const project = { ...publicProject(), backends: [], trusted: true };
+    expect(() => parseConfig({ ...shared, projects: { app: { ...project, authorizations: ["missing"] } } }))
+      .toThrow(/app.*unknown authorization.*missing/i);
+    expect(() => parseConfig({ ...shared, projects: { app: { ...project, trusted: false, authorizations: ["gitlab"] } } }))
+      .toThrow(/trusted/i);
+  });
+
+  it("rejects conflicting Authorization headers across references and runtime profiles", () => {
+    const input = {
+      authorization: {
+        gitlab: { host: "GIT.example.test", type: "gitlab", args: ["env:PAT"] },
+        legacy: { host: "git.example.test", type: "header", args: ["authorization", "env:LEGACY"] },
+      },
+      "network-profiles": { legacy: { headers: { "git.example.test": { authorization: "env:LEGACY" } } } },
+    };
+    const project = { ...publicProject(), backends: [], trusted: true, authorizations: ["gitlab"] };
+    const config = parseConfig({ ...input, projects: { app: project } });
+    expect(() => projectNetworkProfile(config, "app", "legacy")).toThrow(/duplicate Authorization.*git\.example\.test/i);
+    expect(() => parseConfig({ ...input, projects: { app: { ...project, authorizations: ["gitlab", "legacy"] } } }))
+      .toThrow(/duplicate Authorization.*git\.example\.test/i);
+  });
+
   it("validates path rules and positive limits", () => {
     expect(() => parseConfig({ defaults: { retention: 0 } })).toThrow();
     expect(() => parseConfig({
@@ -129,6 +195,27 @@ describe("parseConfig", () => {
 });
 
 describe("ConfigStore", () => {
+  it("round-trips a shared authorization and applies it to each referencing project", async () => {
+    const store = new ConfigStore(join(await temporaryDirectory(), "config.toml"));
+    const gitlab = { host: "git.example.test", type: "basic_auth", args: ["oauth2", "env:GITLAB_PAT"] };
+    const nexus = { host: "nexus.example.test", type: "basic_auth", args: ["reader", "env:NEXUS_PASSWORD"] };
+    const project = { ...publicProject(), backends: [], trusted: true, authorizations: ["gitlab"] };
+    const config = parseConfig({
+      authorization: { gitlab, nexus },
+      "network-profiles": { restricted: { allowed: ["git.example.test"] } },
+      projects: { app: project, other: { ...project, authorizations: ["gitlab", "nexus"] } },
+    });
+    await store.update((draft) => { Object.assign(draft, config); });
+    const saved = await store.load();
+    expect(saved).toEqual(config);
+    expect(projectNetworkProfile(saved, "app").authorization).toEqual([gitlab]);
+    expect(projectNetworkProfile(saved, "other").authorization).toEqual([gitlab, nexus]);
+    expect(projectNetworkProfile(saved, "app", "restricted")).toMatchObject({
+      allowed: ["git.example.test"], authorization: [gitlab],
+    });
+    expect(saved["network-profiles"].restricted?.authorization).toBeUndefined();
+  });
+
   it("loads a missing file as empty config and atomically round-trips TOML", async () => {
     const directory = await temporaryDirectory();
     const configFile = join(directory, "nested", "config.toml");

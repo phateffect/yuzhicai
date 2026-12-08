@@ -37,17 +37,32 @@ Defaults follow the XDG Base Directory specification:
 - Config: `~/.config/yuzhicai/config.toml`.
 - State: `~/.local/share/yuzhicai/`.
 
-Override them with `--config` and `--state`. Start from [examples/config.toml](examples/config.toml) for Aliyun. Set the Team template name and a workspace writable by the template user. For a local VM, use [examples/gondolin.toml](examples/gondolin.toml) and select krun explicitly where supported.
+Override them with `--config` and `--state`. Start from [examples/config.toml](examples/config.toml) for Aliyun. Set the Team ID and a workspace writable by the template user. For a local VM, use [examples/gondolin.toml](examples/gondolin.toml) and select krun explicitly where supported.
 
 Set `E2B_API_KEY`, `E2B_API_URL` and `E2B_DOMAIN` from the Aliyun Team configuration. For example, the Agent Sandbox endpoint pair for Beijing is `https://api.cn-beijing.sandbox.aliyuncs.com` and `cn-beijing.sandbox.aliyuncs.com`. The adapter also accepts the documented FC endpoint suffix `.e2b.fc.aliyuncs.com`. Use a separate backend ID and state for another Team or region. [Aliyun SDK configuration](https://help.aliyun.com/zh/agent-sandbox/e2b-sdk-integration-parameter-description)
 
 ```bash
 node dist/cli/main.js --config examples/config.toml doctor
+node dist/cli/main.js --config examples/config.toml build --backend aliyun
 node dist/cli/main.js --config examples/config.toml prepare mise
 node dist/cli/main.js --config examples/config.toml run mise --no-pty -- git status
 ```
 
-The Aliyun adapter requires an empty public network profile. Private-resource profiles, host/path rules, PTY, detached delivery and in-process SDK handles are unavailable through this adapter. Snapshot expiry is recorded conservatively using the documented seven-day default. [Aliyun Snapshot documentation](https://help.aliyun.com/zh/agent-sandbox/snapshots)
+Aliyun templates work without a network profile. Agent Sandbox endpoints support exact-host HTTPS header injection. Path filtering, PTY, detached delivery and in-process SDK handles are unavailable through this adapter. Snapshot expiry is recorded conservatively using the documented seven-day default. [Aliyun Snapshot documentation](https://help.aliyun.com/zh/agent-sandbox/snapshots)
+
+### Build an Aliyun template
+
+Configure `[backends.aliyun.build]` with `region`, `teamId` and either `sizes = ["1c1g", "1c2g"]` or a single `cpu` and `memoryGiB` pair. Optional `diskGiB` defaults to 15. The builder uses the regional official MicroVM base image by default. It installs Git, a pinned and checksum-verified mise binary, curl and CA certificates. Set `image` to override the base with a compatible Linux amd64 image. See the [managed template example](examples/config.toml).
+
+If the template needs a VPC, set its ID, vSwitch IDs and security group ID in `[backends.aliyun.build.vpc]`. These settings bind the VPC at sandbox runtime. Build steps download tools over public HTTPS. VPC routes, security group and the template's `internetAccess` setting govern egress. Optional `allowed` and `denied` rules further restrict access on create and restore. Existing profiles can still use `allowedInternal` as the allowlist when `allowed` is omitted. [Aliyun VPC configuration](https://help.aliyun.com/zh/agent-sandbox/vpc-network-configuration-1)
+
+`yzc build` builds a new version of each configured size in order and waits for `ready`. If a matching build is still in progress, it waits for that build. Aliyun names use `yuzhi-<size>-YYYY-MM-DD-<n>`, for example `yuzhi-2c8g-2026-12-08-1`. The date uses Asia/Shanghai and the sequence starts at 1 for each size and date within a region and Team. The local alias stays `2c8g`. SQLite switches its alias to the new template ID once the build is ready. [Aliyun template name rules](https://help.aliyun.com/zh/agent-sandbox/console-management-custom-templates)
+
+Cold prepare uses the first configured size. It reuses a matching template or builds one on demand, including when the build configuration or VPC changes. Use `prepare --clean` to begin from the current base template when a warm snapshot already exists. You can also supply an existing template ID as `template = "..."` by omitting the build block.
+
+`[backends.aliyun.build.env]` supplies literal environment values to the tool installation step for all sizes. Keep secrets out of this table. The variables are scoped to the build step and are not added to the runtime sandbox environment.
+
+Template management requires explicit RAM credentials in `ALIBABA_CLOUD_ACCESS_KEY_ID` and `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, plus `ALIBABA_CLOUD_SECURITY_TOKEN` for STS. The RAM identity needs `sandbox:CreateTemplate`, `sandbox:GetTemplate` and `sandbox:ListTemplates`. The existing `E2B_*` variables authenticate sandbox operations. If you keep these locally in `.env`, load it explicitly with `node --env-file=.env`. [Aliyun template OpenAPI](https://help.aliyun.com/zh/agent-sandbox/build-and-manage-custom-templates-with-code)
 
 Every project must provide non-interactive, idempotent commands:
 
@@ -58,29 +73,53 @@ mise run prepare
 
 yuzhicai does not infer languages or package managers. The project owns those tasks. The Gondolin driver sets `tmpfs: {}` by default so normal scratch paths are captured by disk checkpoints; project state in external VFS mounts is not captured.
 
-## Private resources on Gondolin
-
-Use read-only, least-privilege credentials. Real values are resolved only from host environment variables and replaced by the Gondolin host-side egress layer:
+Set non-secret process variables for prepare and runtime in a project's `env` table.
 
 ```toml
-[network-profiles.company]
-allowed = ["git.example.com", "nexus.example.com"]
-# allowedInternal = ["git.example.com"] # only when the host resolves internally
+[projects.private-example.env]
+HTTPS_PROXY = "http://proxy.example.com:1080"
+```
 
-[network-profiles.company.headers."git.example.com"]
-Authorization = "env:GIT_READONLY_AUTH"
+Both proxy bypass variables include `localhost`, `127.0.0.1`, the effective header-injection hosts and any extra entries in `NO_PROXY` or `no_proxy`. Clients that honor them use the backend credential-injection path for those hosts. Existing `prepareEnv` declarations still load, with `env` taking precedence. Keep real credentials in network authorization rules.
 
-[network-profiles.company.headers."nexus.example.com"]
-Authorization = "env:NEXUS_READONLY_AUTH"
+`yzc run` launches commands through `mise exec`. Prepare also saves shell startup configuration in the project snapshot. A Bash, Zsh or POSIX login shell opened as the prepared user can load the project variables and mise when started from that snapshot. A shell opened in the user's home starts in the project workspace. A bare provider template supplies the base tools and needs a project snapshot for project-specific setup. When a console starts a snapshot directly, the provider needs its own authorization rules for access to private services. [mise shell setup](https://mise.jdx.dev/shell-setup.html)
+
+## Private repositories and package registries
+
+Define each reusable authorization once and list its name in each project's `authorizations`. Each rule targets one exact host.
+
+```toml
+[authorization.gitlab]
+host = "git.example.com"
+type = "gitlab"
+args = ["env:GITLAB_PAT"]
+
+[authorization.github]
+host = "github.com"
+type = "github"
+args = ["env:GITHUB_PAT"]
+
+[authorization.nexus]
+host = "nexus.example.com"
+type = "basic_auth"
+args = ["reader", "env:NEXUS_PASSWORD"]
+
+[authorization.registry]
+host = "registry.example.com"
+type = "header"
+args = ["X-Api-Key", "env:REGISTRY_API_KEY"]
 
 [projects.private-example]
 repository = "https://git.example.com/team/private-example.git"
-backends = ["local"]
-network = "company"
+authorizations = ["gitlab", "github", "nexus", "registry"]
 trusted = true
 ```
 
-`trusted = true` is mandatory for a credentialed profile because mise tasks execute project code. Environment values contain the complete header, for example `Bearer token` or a Basic value. Secrets never belong in TOML, Git URLs, guest env/files, logs or snapshots.
+`gitlab` and `github` turn a token reference into Basic authentication for Git over HTTPS. Use a GitLab PAT with `read_repository` or a GitHub token with read access to its target repositories. `basic_auth` takes a username and a password reference. `header` takes a header name and a reference to its complete value. For Bearer authentication, set `args = ["Authorization", "env:API_AUTH"]` and put the full `Bearer …` value in `API_AUTH`. [GitLab PAT documentation](https://docs.gitlab.com/user/profile/personal_access_tokens/) [GitHub PAT documentation](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+
+`trusted = true` is required because project commands can make requests using these credentials. Keep real values in the host environment. For a local `.env`, run `node --env-file=.env dist/cli/main.js prepare private-example`.
+
+When a network profile is selected, its headers and inline authorization rules apply alongside the project's references. Use `[network-profiles.company.headers."npm.example.com"]` with `Authorization = "env:NPM_READONLY_AUTH"` to set a header directly on a profile. A project's named or inline rule cannot repeat a header already configured for the same host. Header names are compared case-insensitively.
 
 SOPS can supply the environment without a custom secret manager:
 
@@ -88,7 +127,9 @@ SOPS can supply the environment without a custom secret manager:
 sops exec-env secrets.enc.yaml 'node dist/cli/main.js prepare --all'
 ```
 
-Omit `allowed` to allow public destinations. Set `allowed = []` to deny all mediated HTTP(S). Header rules do not expand network access. Internal ranges remain blocked unless an exact host appears in `allowedInternal`.
+Aliyun Agent Sandbox defaults to exact-host HTTPS port 443 rules. If a deployment rejects port-qualified rules, `headerInjection = "host"` under its Aliyun backend selects exact-domain rules that cover both HTTPS 443 and plain HTTP 80. On supported templates, prepare imports the platform CA into a writable project JDK trust store for authenticated Java requests. The adapter clears header rules before taking a snapshot and reapplies current values on restore. [Aliyun credential injection](https://help.aliyun.com/zh/agent-sandbox/credential-injection/) [Aliyun certificate trust](https://help.aliyun.com/zh/agent-sandbox/credential-usage-limits)
+
+Gondolin requires an exact entry in `allowedInternal` if the destination resolves internally. Omit `allowed` to allow public destinations, or set `allowed = []` to deny all mediated HTTP(S) traffic.
 
 ## CLI
 
