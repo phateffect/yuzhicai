@@ -43,7 +43,7 @@ Use the proxy only for downloads when needed. Never disable TLS verification.
 
 - Real credentials may exist only in the control plane and backend egress proxy.
 - Never inject real secrets into guest env/files, Git config, snapshots, logs or API output.
-- Keep project `env` limited to non-secret values. Prepare and run merge loopback and effective credential-injection hosts into `NO_PROXY` and `no_proxy`.
+- Keep `defaults.env`, named authorization `env`, and project `env` limited to non-secret literal values. Inline profile authorizations do not support `env`. Prepare and run merge loopback and effective credential-injection hosts into `NO_PROXY` and `no_proxy`.
 - Use HTTPS repository URLs without embedded credentials.
 - Require explicit project trust for named authorizations and credentialed profiles, including run-time overrides.
 - Use exact hosts in project network rules. Gondolin requires `allowedInternal` for internal addresses. With no network profile configured, managed Aliyun VPC templates rely on provider routing and security groups. Optional host rules apply on create and restore.

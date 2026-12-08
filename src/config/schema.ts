@@ -21,11 +21,18 @@ const repositorySchema = z.string().refine((value) => {
   }
 }, "repository must be an HTTPS URL without embedded credentials");
 
+const environmentValue = z.string().refine(
+  (value) => !value.includes("\0") && !secretReferenceSchema.safeParse(value).success,
+  "expected a literal environment value, without secret references or NUL bytes",
+);
+const literalEnvironmentSchema = z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), environmentValue);
+
 const defaultsSchema = z.strictObject({
   backend: z.string().min(1).optional(),
   network: z.string().min(1).optional(),
   retention: z.number().int().positive().default(3),
   concurrency: z.number().int().positive().default(4),
+  env: literalEnvironmentSchema.optional(),
 }).default({ retention: 3, concurrency: 4 });
 
 const gondolinBackendSchema = z.strictObject({
@@ -58,12 +65,6 @@ const aliyunSizeSchema = z.string().superRefine((alias, context) => {
     context.addIssue({ code: "custom", message: "expected a size such as 1c2g" });
   }
 });
-
-const environmentValue = z.string().refine(
-  (value) => !value.includes("\0") && !secretReferenceSchema.safeParse(value).success,
-  "expected a literal environment value, without secret references or NUL bytes",
-);
-const literalEnvironmentSchema = z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), environmentValue);
 
 const aliyunTemplateSchema = z.strictObject({
   region: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)+$/),
@@ -128,16 +129,19 @@ const authorizationSchema = z.discriminatedUnion("type", [
       z.string().min(1).refine((value) => !/[:\x00-\x1f\x7f]/.test(value), "invalid Basic Auth username"),
       secretReferenceSchema,
     ]),
+    env: literalEnvironmentSchema.optional(),
   }),
   z.strictObject({
     host: hostSchema,
     type: z.enum(["gitlab", "github"]),
     args: z.tuple([secretReferenceSchema]),
+    env: literalEnvironmentSchema.optional(),
   }),
   z.strictObject({
     host: hostSchema,
     type: z.literal("header"),
     args: z.tuple([headerNameSchema, secretReferenceSchema]),
+    env: literalEnvironmentSchema.optional(),
   }),
 ]);
 
@@ -167,6 +171,11 @@ const networkProfileSchema = z.strictObject({
   authorization: z.array(authorizationSchema).optional(),
   paths: z.record(hostSchema, pathRuleSchema).default({}),
 }).superRefine((profile, context) => {
+  for (const [index, entry] of (profile.authorization ?? []).entries()) {
+    if (entry.env) context.addIssue({
+      code: "custom", path: ["authorization", index, "env"], message: "env is supported only on a named authorization",
+    });
+  }
   for (const { index, host, header } of duplicateAuthorizationHeaders(profile)) {
     context.addIssue({ code: "custom", path: ["authorization", index], message: `duplicate ${header} for host ${host}` });
   }
@@ -180,7 +189,6 @@ const projectSchema = z.strictObject({
   network: z.string().min(1).optional(),
   authorizations: z.array(z.string().min(1)).optional(),
   env: literalEnvironmentSchema.optional(),
-  prepareEnv: literalEnvironmentSchema.optional(),
   enabled: z.boolean().default(true),
   trusted: z.boolean().default(false),
   schedule: z.string().min(1).optional(),

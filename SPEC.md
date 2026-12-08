@@ -397,7 +397,9 @@ mise run prepare
 
 yuzhicai 不理解这些操作的内部语义。
 
-`[projects.<id>.env]` 为预热和运行声明非机密环境变量，包括 Git 和 mise。`NO_PROXY` 和 `no_proxy` 统一使用回环地址、用户配置与生效的 Header 注入主机的并集。`yzc run` 通过 `mise exec` 启动命令。预热将非机密环境与 mise 初始化写入快照中的用户 shell 配置。真实凭证由后端出站代理注入。
+`[defaults.env]` 为所有项目的预热和运行声明公共非机密环境变量。`[authorization.<name>.env]` 为选用该命名认证的项目声明关联变量；Network Profile 的内联认证不支持 `env`。`[projects.<id>.env]` 声明项目变量。这些表可以配置 Git 和 mise，只接受非机密字面量，拒绝 `env:` 密钥引用。
+
+环境按 `defaults.env`、项目 `authorizations` 顺序排列的 `authorization.env`、`project.env` 依次合并，后者覆盖前者。`NO_PROXY` 和 `no_proxy` 在合并后统一使用回环地址、用户配置与生效的 Header 注入主机的并集。同一有效环境用于 prepare、run、launch 和 detach 的 Sandbox 创建或恢复（Provider 支持时）、命令执行和 shell 初始化。`yzc run` 通过 `mise exec` 启动命令。预热将有效非机密环境与 mise 初始化写入快照中的用户 shell 配置。真实凭证由后端出站代理注入。
 
 ### 9.3 Prepare Contract
 
@@ -530,13 +532,16 @@ host = "git.example.com"
 type = "gitlab"
 args = ["env:GITLAB_PAT"]
 
+[authorization.gitlab.env]
+GIT_TERMINAL_PROMPT = "0"
+
 [projects.kt-mixer]
 repository = "https://git.example.com/team/kt-mixer.git"
 authorizations = ["gitlab"]
 trusted = true
 ```
 
-`gitlab` 和 `github` 接受一个 Token 引用，用于 Git HTTPS 认证。`basic_auth` 接受用户名和密码引用。`header` 接受任意合法 Header 名称及其完整值的引用。多个项目可以引用同一个命名认证。选用 Network Profile 时，合并且校验该 Profile 的内联认证、原始 Header 和项目的引用。内联规则或项目引用与同一主机的已有 Header 冲突时拒绝配置，Header 名称比较忽略大小写。运行时指定的 Network Profile 仍与项目的认证引用合并。
+`gitlab` 和 `github` 接受一个 Token 引用，用于 Git HTTPS 认证。`basic_auth` 接受用户名和密码引用。`header` 接受任意合法 Header 名称及其完整值的引用。多个项目可以引用同一个命名认证。命名认证可选的 `env` 只应用于引用它的项目，内联认证不能声明 `env`。选用 Network Profile 时，合并且校验该 Profile 的内联认证、原始 Header 和项目的引用。内联规则或项目引用与同一主机的已有 Header 冲突时拒绝配置，Header 名称比较忽略大小写。运行时指定的 Network Profile 仍与项目的认证引用合并。
 
 ### 10.5 Secret Resolution
 
@@ -647,6 +652,9 @@ Snapshot 不应包含真实认证凭证或持久化认证策略。
 backend = "local"
 network = "company"
 retention = 3
+
+[defaults.env]
+HTTPS_PROXY = "http://proxy.example.com:1080"
 
 [backends.local]
 driver = "gondolin"
