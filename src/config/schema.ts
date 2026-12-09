@@ -75,6 +75,11 @@ const aliyunTemplateSchema = z.strictObject({
   env: literalEnvironmentSchema.optional(),
   diskGiB: z.number().int().positive().max(Math.floor(Number.MAX_SAFE_INTEGER / 1024)).default(15),
   image: z.string().min(1).optional(),
+  prebuilt: z.boolean().optional(),
+  registryAuth: z.strictObject({
+    username: z.string().min(1),
+    password: secretReferenceSchema,
+  }).optional(),
   internetAccess: z.boolean().default(true),
   vpc: z.strictObject({
     id: z.string().regex(/^vpc-[a-z0-9]+$/),
@@ -86,6 +91,12 @@ const aliyunTemplateSchema = z.strictObject({
     context.addIssue({ code: "custom", path: ["sizes"], message: "use either sizes or cpu and memoryGiB" });
   } else if (!build.sizes && (build.cpu === undefined || build.memoryGiB === undefined)) {
     context.addIssue({ code: "custom", path: ["sizes"], message: "configure sizes or both cpu and memoryGiB" });
+  }
+  if (build.prebuilt && !build.image) {
+    context.addIssue({ code: "custom", path: ["prebuilt"], message: "prebuilt requires an image" });
+  }
+  if (build.registryAuth && !build.prebuilt) {
+    context.addIssue({ code: "custom", path: ["registryAuth"], message: "registryAuth requires prebuilt mode" });
   }
 }).transform((build) => ({
   ...build,

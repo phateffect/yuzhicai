@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AliyunTemplateBuilder, readTemplateCredentials, templateFingerprint, templateRequest } from "../../src/backends/e2b/template.js";
+import { AliyunTemplateBuilder, readTemplateCredentials, readTemplateRegistryAuth, templateFingerprint, templateRequest } from "../../src/backends/e2b/template.js";
 import { parseConfig, type AliyunTemplateSpec } from "../../src/config/schema.js";
 import { createDatabase } from "../../src/db/database.js";
 
@@ -33,8 +33,8 @@ describe("Aliyun managed templates", () => {
     expect(parseConfig({
       backends: { cloud: { driver: "e2b", provider: "aliyun", build } },
     }).backends.cloud?.template).toBe("2c8g");
-    expect(templateRequest(build, "yuzhi-2c8g-2026-12-08-1")).toMatchObject({
-      teamID: "team-test", name: "yuzhi-2c8g-2026-12-08-1", runtimeConfig: {
+    expect(templateRequest(build, "yuzhi-2c8g-20261208-1")).toMatchObject({
+      teamID: "team-test", name: "yuzhi-2c8g-20261208-1", runtimeConfig: {
         cpu: 2, memorySize: 8192, diskSize: 15360,
         vpcConfig: { vpcId: "vpc-a", vSwitchIds: ["vsw-a"], securityGroupId: "sg-a" },
         sandboxConfig: { generation: 2, steps: expect.arrayContaining([
@@ -42,8 +42,44 @@ describe("Aliyun managed templates", () => {
         ]) },
       },
     });
-    expect(templateRequest(build, "yuzhi-2c8g-2026-12-08-1").runtimeConfig.sandboxConfig.steps[0]?.args[0])
-      .toContain("/download/v2026.12.5/mise-v2026.12.5-linux-x64");
+    const tools = templateRequest(build, "yuzhi-2c8g-20261208-1").runtimeConfig.sandboxConfig.steps[0]!.args[0]!;
+    expect(tools).toContain("extrepo enable mise");
+    expect(tools).toContain("apt-get install -y --no-install-recommends mise");
+    expect(tools).not.toContain("github.com/jdx/mise");
+    expect(tools).toContain("docker.io");
+    expect(tools).toContain("docker-cli");
+    expect(tools).toContain("iptables");
+    expect(tools).toContain("usermod -aG docker user");
+    expect(tools).toContain("docker --version");
+    expect(tools).toContain("dockerd --version");
+  });
+
+  it("uses a prebuilt private OCI image without repeating tool installation", () => {
+    const image = "registry-vpc.example.test/team/yuzhicai:1.8.0";
+    const configured = parseConfig({
+      backends: { cloud: { driver: "e2b", provider: "aliyun", build: {
+        ...build, image, prebuilt: true,
+        registryAuth: { username: "reader", password: "env:REGISTRY_PASSWORD" },
+      } } },
+    }).backends.cloud;
+    if (configured?.driver !== "e2b" || !configured.build) throw new Error("Expected managed E2B");
+    const prebuilt = configured.build;
+    const request = templateRequest(prebuilt, "yuzhi-2c8g-20261209-1");
+    expect(request.runtimeConfig.sandboxConfig).toMatchObject({
+      image, registryType: "oci",
+      registryConfig: { networkConfig: { vpcId: "vpc-a", vSwitchId: "vsw-a", securityGroupId: "sg-a" } },
+      steps: [{ type: "USER", args: ["user"] }],
+    });
+    expect(JSON.stringify(request)).not.toContain("REGISTRY_PASSWORD");
+    expect(readTemplateRegistryAuth(prebuilt, { REGISTRY_PASSWORD: "registry-secret" })).toEqual({
+      userName: "reader", password: "registry-secret",
+    });
+    expect(() => readTemplateRegistryAuth(prebuilt, {})).toThrow(/REGISTRY_PASSWORD/);
+    expect(templateRequest({ ...build, image }, "custom-image-default").runtimeConfig.sandboxConfig.steps)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ type: "RUN" })]));
+    expect(() => parseConfig({
+      backends: { cloud: { driver: "e2b", provider: "aliyun", build: { ...build, prebuilt: true } } },
+    })).toThrow(/prebuilt.*image/);
   });
 
   it("uses the requested size and passes literal build environment to the tool step", async () => {
@@ -93,22 +129,40 @@ describe("Aliyun managed templates", () => {
     vi.setSystemTime(new Date("2026-12-07T16:05:00Z"));
     const api = {
       list: vi.fn().mockResolvedValue([
-        { name: "yuzhi-2c8g-2026-12-08-9", id: "older" },
-        { name: "yuzhi-2c8g-2026-12-08-10", id: "latest" },
-        { name: "yuzhi-2c8g-2026-12-07-99", id: "yesterday" },
-        { name: "yuzhi-4c8g-2026-12-08-99", id: "other-size" },
+        { name: "yuzhi-2c8g-20261208-9", id: "older" },
+        { name: "yuzhi-2c8g-20261208-10", id: "latest" },
+        { name: "yuzhi-2c8g-20261207-99", id: "yesterday" },
+        { name: "yuzhi-4c8g-20261208-99", id: "other-size" },
       ]),
       create: vi.fn().mockResolvedValueOnce("tmpl-11").mockResolvedValueOnce("tmpl-tomorrow"),
       status: vi.fn().mockResolvedValue({ state: "ready" }),
     };
     const service = new AliyunTemplateBuilder(db, build, () => api);
     await expect(service.ensure(undefined, undefined, { rebuild: true })).resolves.toMatchObject({ templateId: "tmpl-11" });
-    expect(api.create.mock.calls[0]?.[0].name).toBe("yuzhi-2c8g-2026-12-08-11");
+    expect(api.create.mock.calls[0]?.[0].name).toBe("yuzhi-2c8g-20261208-11");
     await expect(service.ensure()).resolves.toMatchObject({ templateId: "tmpl-11" });
     expect(api.list).toHaveBeenCalledTimes(1);
     vi.setSystemTime(new Date("2026-12-08T16:05:00Z"));
     await expect(service.ensure(undefined, undefined, { rebuild: true })).resolves.toMatchObject({ templateId: "tmpl-tomorrow" });
-    expect(api.create.mock.calls[1]?.[0].name).toBe("yuzhi-2c8g-2026-12-09-1");
+    expect(api.create.mock.calls[1]?.[0].name).toBe("yuzhi-2c8g-20261209-1");
+  });
+
+  it("ignores dashed date versions when allocating compact names", async () => {
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    vi.setSystemTime(new Date("2026-12-07T16:05:00Z"));
+    const api = {
+      list: vi.fn().mockResolvedValue([{
+        name: "yuzhi-2c8g-2026-12-08-9", id: "tmpl-legacy-date",
+        fingerprint: templateFingerprint(build), state: "ready",
+      }]),
+      create: vi.fn().mockResolvedValue("tmpl-compact"),
+      status: vi.fn().mockResolvedValue({ state: "ready" }),
+    };
+    const service = new AliyunTemplateBuilder(db, build, () => api);
+    await expect(service.ensure()).resolves.toMatchObject({ templateId: "tmpl-compact" });
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.create.mock.calls[0]?.[0].name).toBe("yuzhi-2c8g-20261208-1");
   });
 
   it("recovers an already submitted managed template without a local record", async () => {
@@ -134,7 +188,7 @@ describe("Aliyun managed templates", () => {
     const status = vi.fn().mockRejectedValueOnce(new Error("temporary transport failure")).mockResolvedValue({ state: "ready" });
     const api = {
       list: vi.fn().mockResolvedValueOnce([]).mockResolvedValue([{
-        name: "yuzhi-2c8g-2026-12-08-1", id: "tmpl-01", fingerprint: templateFingerprint(build), state: "building",
+        name: "yuzhi-2c8g-20261208-1", id: "tmpl-01", fingerprint: templateFingerprint(build), state: "building",
       }]),
       create: vi.fn().mockResolvedValue("tmpl-01"), status,
     };

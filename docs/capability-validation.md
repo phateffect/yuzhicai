@@ -134,4 +134,31 @@ YZC_RUN_ALIYUN_CONTRACT=1 mise exec -- pnpm exec vitest run tests/contract/aliyu
 
 Managed template tests cover the OpenAPI request shape, date and sequence allocation, ordered multi-size builds, build-only environment quoting, SQLite alias publication after readiness, recovery after interruption, and VPC profiles with and without optional host rules on create and restore. A live template build and VPC reachability test require real Team and VPC configuration plus explicit RAM credentials in environment variables.
 
+### Docker-in-Docker and compact names
+
+On 2026-12-08, the real Beijing managed VPC build produced ready Gen2 template `sgnpgg111fppoox6aoea`, named `yuzhi-4c16g-20261208-7`. Provider inspection confirmed generation 2, the compact date and ready state.
+
+The build-network investigation isolated apt from HTTPS downloads. Debian apt repositories were reachable directly. Direct GitHub downloads of the mise binary repeatedly failed, and a curl explicitly using the configured company proxy timed out after apt had succeeded; the build network could not reach that proxy. Installing mise through `extrepo` and its apt repository succeeded instead. Debian trixie also required the separate `docker-cli` package because `docker.io` contains only the daemon.
+
+A real runtime Docker contract then created a sandbox from the new template, started `dockerd` with the configured non-secret proxy in the daemon environment, and ran `docker info` as the default user. It pulled the public `alpine:3.22` image through that proxy and `docker run --rm` printed `yzc-dind-ok`. The runtime sandbox could use the proxy even though the template build network could not. The company artifact-registry fallback was not needed. One real contract test passed, the sandbox was destroyed, and no temporary snapshot was created.
+
+```bash
+# Supply E2B_API_KEY, E2B_API_URL and E2B_DOMAIN.
+# Replace the example proxy with a non-secret proxy reachable from the runtime sandbox.
+YZC_RUN_ALIYUN_CONTRACT=1 \
+YZC_ALIYUN_TEMPLATE=sgnpgg111fppoox6aoea \
+YZC_DOCKER_PROXY=http://proxy.example.com:1080 \
+mise exec -- pnpm exec vitest run tests/contract/aliyun-docker.test.ts
+```
+
+`YZC_DOCKER_IMAGE` overrides the default Alpine image. After a primary pull failure, setting `YZC_DOCKER_FALLBACK_IMAGE` allows one explicit fallback to an Alpine-compatible company artifact image; proxy URLs with embedded credentials are rejected.
+
+### Prebuilt VPC OCI image
+
+On 2026-12-09, the local `linux/amd64` image `yuzhicai-pi:1.8.0` was pushed to the private ACR repository and pulled back with matching config `fcc534272f84648f7f2ff777016c1c4f8cdce3f5e853fd564e626fa5389965c0`. The image installs Debian Docker/Compose packages and extrepo/mise, plus user-global fd 10.5.2, ripgrep 16.0.0 and pi 1.8.0. Its build proxy was supplied only as a one-time build argument and is not persisted in the image or this document.
+
+A real prebuilt build produced ready Gen2 template `ajwmhhvgk01r8rbbf18n`, named `yuzhi-4c16g-20261209-1`, from `leyan-aipaas-registry-vpc.cn-beijing.cr.aliyuncs.com/aipaas/yuzhicai:1.8.0`. Provider inspection confirmed the VPC registry network and only the `USER user` step; no installation RUN was repeated. The private registry password was resolved from the control-plane environment and was not placed in the fingerprint or resource tags.
+
+A real sandbox from this template passed `mise --version`, `mise ls`, `fd --version`, `rg --version`, `pi --version`, `docker --version`, `dockerd --version`, `docker-compose version` and `docker compose version`. The focused DinD contract then passed again with the daemon proxy explicitly verified, pulled Alpine and printed the container marker. All validation sandboxes were removed; the final active-sandbox count for this template was zero.
+
 Unit and integration tests verify that common, selected named-authorization and project process variables reach prepare/runtime create, restore, exec and shell initialization with the documented precedence, and that both proxy bypass variables include each effective header-injection host. These doubles are not new Provider contract evidence. In the live kt-mixer run, the sandbox's system CA covered curl. Gradle resolved Nexus dependencies after the Agent Sandbox CA was imported into the project's JDK trust store. [Aliyun credential usage limits](https://help.aliyun.com/zh/agent-sandbox/credential-usage-limits)

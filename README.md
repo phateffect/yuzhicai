@@ -52,15 +52,31 @@ Aliyun templates work without a network profile. Agent Sandbox endpoints support
 
 ### Build an Aliyun template
 
-Configure `[backends.aliyun.build]` with `region`, `teamId` and either `sizes = ["1c1g", "1c2g"]` or a single `cpu` and `memoryGiB` pair. Optional `diskGiB` defaults to 15. The builder uses the regional official MicroVM base image by default. It installs Git, a pinned and checksum-verified mise binary, curl and CA certificates. Set `image` to override the base with a compatible Linux amd64 image. See the [managed template example](examples/config.toml).
+Configure `[backends.aliyun.build]` with `region`, `teamId` and either `sizes = ["1c1g", "1c2g"]` or a single `cpu` and `memoryGiB` pair. Optional `diskGiB` defaults to 15. The builder uses the regional official MicroVM base image by default. It installs Git, curl, CA certificates, the Docker CLI and daemon, iptables and extrepo, then enables the external mise apt repository and installs mise. Set `image` to override the base with a compatible Linux amd64 image. See the [managed template example](examples/config.toml).
 
-If the template needs a VPC, set its ID, vSwitch IDs and security group ID in `[backends.aliyun.build.vpc]`. These settings bind the VPC at sandbox runtime. Build steps download tools over public HTTPS. VPC routes, security group and the template's `internetAccess` setting govern egress. Optional `allowed` and `denied` rules further restrict access on create and restore. Existing profiles can still use `allowedInternal` as the allowlist when `allowed` is omitted. [Aliyun VPC configuration](https://help.aliyun.com/zh/agent-sandbox/vpc-network-configuration-1)
+If the template needs a VPC, set its ID, vSwitch IDs and security group ID in `[backends.aliyun.build.vpc]`. These settings bind the VPC at sandbox runtime. Build steps need outbound access to the Debian repositories and the external mise apt repository. VPC routes, security group and the template's `internetAccess` setting govern egress. Optional `allowed` and `denied` rules further restrict access on create and restore. Existing profiles can still use `allowedInternal` as the allowlist when `allowed` is omitted. [Aliyun VPC configuration](https://help.aliyun.com/zh/agent-sandbox/vpc-network-configuration-1)
 
-`yzc build` builds a new version of each configured size in order and waits for `ready`. If a matching build is still in progress, it waits for that build. Aliyun names use `yuzhi-<size>-YYYY-MM-DD-<n>`, for example `yuzhi-2c8g-2026-12-08-1`. The date uses Asia/Shanghai and the sequence starts at 1 for each size and date within a region and Team. The local alias stays `2c8g`. SQLite switches its alias to the new template ID once the build is ready. [Aliyun template name rules](https://help.aliyun.com/zh/agent-sandbox/console-management-custom-templates)
+`yzc build` builds a new version of each configured size in order and waits for `ready`. If a matching build is still in progress, it waits for that build. Aliyun names use `yuzhi-<size>-YYYYMMDD-<n>`, for example `yuzhi-2c8g-20261208-1`. The date uses Asia/Shanghai and the sequence starts at 1 for each size and date within a region and Team. Only compact names participate in managed version selection and sequence allocation; older dashed-date names are not reused. The local alias stays `2c8g`. SQLite switches its alias to the new template ID once the build is ready. [Aliyun template name rules](https://help.aliyun.com/zh/agent-sandbox/console-management-custom-templates)
 
 Cold prepare uses the first configured size. It reuses a matching template or builds one on demand, including when the build configuration or VPC changes. Use `prepare --clean` to begin from the current base template when a warm snapshot already exists. You can also supply an existing template ID as `template = "..."` by omitting the build block.
 
 `[backends.aliyun.build.env]` supplies literal environment values to the tool installation step for all sizes. Keep secrets out of this table. The variables are scoped to the build step and are not added to the runtime sandbox environment.
+
+To reuse an image that already contains the common tools, set `prebuilt = true`. This skips all installation RUN steps and retains only the default-user step, so every configured size can consume the same immutable image without reinstalling packages. A custom `image` without `prebuilt` keeps the existing installation behavior. For a private standard OCI registry, configure a non-secret username and an environment-backed password:
+
+```toml
+[backends.aliyun.build]
+image = "registry-vpc.example.com/team/yuzhicai:1.8.0"
+prebuilt = true
+
+[backends.aliyun.build.registryAuth]
+username = "reader"
+password = "env:REGISTRY_PASSWORD"
+```
+
+For a VPC-only private registry, the registry network uses the template VPC, security group and first sorted vSwitch from `build.vpc`. The password is resolved before any template API call, sent only in the authenticated create request, and excluded from the request fingerprint and resource tags. Aliyun encrypts it on the server side. No TLS verification bypass is enabled.
+
+Templates add the default user to the `docker` group. If the Docker daemon is not already running, start it with `sudo -n dockerd`. When image pulls require a proxy, pass non-secret `HTTP_PROXY` and `HTTPS_PROXY` values to `dockerd` itself; setting them only for the Docker CLI does not configure the daemon's pull network. Build-step environment values are not runtime daemon configuration.
 
 Template management requires explicit RAM credentials in `ALIBABA_CLOUD_ACCESS_KEY_ID` and `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, plus `ALIBABA_CLOUD_SECURITY_TOKEN` for STS. The RAM identity needs `sandbox:CreateTemplate`, `sandbox:GetTemplate` and `sandbox:ListTemplates`. The existing `E2B_*` variables authenticate sandbox operations. If you keep these locally in `.env`, load it explicitly with `node --env-file=.env`. [Aliyun template OpenAPI](https://help.aliyun.com/zh/agent-sandbox/build-and-manage-custom-templates-with-code)
 

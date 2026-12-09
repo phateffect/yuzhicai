@@ -7,22 +7,21 @@ import { ProviderError, YuzhicaiError } from "../../core/errors.js";
 import type { AppDatabase } from "../../db/database.js";
 import { acquireLease, createLease, hasActiveLease, keepLeaseAlive, releaseLease, type LeaseInput } from "../../db/leases.js";
 import { aliyunTemplates } from "../../db/schema.js";
-import { safeErrorMessage, type SecretEnvironment } from "../../network/secrets.js";
+import { resolveSecret, safeErrorMessage, type SecretEnvironment } from "../../network/secrets.js";
 
 const require = createRequire(import.meta.url);
 const fingerprintTag = "yuzhicai-spec";
-const miseVersion = "v2026.12.5";
-const miseAsset = `mise-${miseVersion}-linux-x64`;
-const miseHash = "144e9d71401f86e975375a1b466e8ee419f2e0c3f7a5d5d217e436545e1cc624";
 const installTools = [
   "apt-get update",
-  "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates curl",
-  `curl -fLsS https://github.com/jdx/mise/releases/download/${miseVersion}/${miseAsset} -o /tmp/${miseAsset}`,
-  `printf '%s  %s\\n' '${miseHash}' '/tmp/${miseAsset}' | sha256sum -c -`,
-  `install -m 0755 /tmp/${miseAsset} /usr/local/bin/mise`,
-  `rm /tmp/${miseAsset}`,
+  "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates curl docker.io docker-cli iptables extrepo",
+  "extrepo enable mise",
+  "apt-get update",
+  "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mise",
+  "usermod -aG docker user",
   "git --version",
   "mise --version",
+  "docker --version",
+  "dockerd --version",
 ].join(" && ");
 
 export interface BuiltTemplate {
@@ -51,7 +50,19 @@ export function templateRequest(build: AliyunTemplateSpec, name: string) {
         generation: 2,
         osType: "linux-amd64",
         image: build.image ?? `fc-e2b-registry.${build.region}.cr.aliyuncs.com/runtime-v2/base:v0.1.5`,
-        steps: [
+        ...(build.registryAuth ? {
+          registryType: "oci",
+          registryConfig: {
+            ...(build.vpc ? { networkConfig: {
+              vpcId: build.vpc.id,
+              vSwitchId: [...new Set(build.vpc.vSwitchIds)].sort()[0]!,
+              securityGroupId: build.vpc.securityGroupId,
+            } } : {}),
+          },
+        } : {}),
+        steps: build.prebuilt ? [
+          { type: "USER", args: ["user"] },
+        ] : [
           { type: "RUN", args: [tools, "root"] },
           { type: "USER", args: ["user"] },
         ],
@@ -88,7 +99,7 @@ interface TemplateApi {
 async function selectTemplate(api: TemplateApi, build: AliyunTemplateSpec, fingerprint: string, rebuild: boolean) {
   const alias = aliyunTemplateAlias(build);
   const prefix = `yuzhi-${alias}-`;
-  const pattern = new RegExp(`^${prefix}(\\d{4}-\\d{2}-\\d{2})-([1-9]\\d*)$`);
+  const pattern = new RegExp(`^${prefix}(\\d{8})-([1-9]\\d*)$`);
   const templates = await api.list();
   const versions = templates.flatMap((template) => {
     const match = pattern.exec(template.name);
@@ -103,7 +114,7 @@ async function selectTemplate(api: TemplateApi, build: AliyunTemplateSpec, finge
       && template.fingerprint === fingerprint && !failedStates.has(template.state ?? ""));
     if (legacy?.id) return legacy.id;
   }
-  const today = buildDate.format(new Date());
+  const today = buildDate.format(new Date()).replaceAll("-", "");
   const sequence = (versions.find((template) => template.date === today)?.sequence ?? 0) + 1;
   const name = `${prefix}${today}-${sequence}`;
   if (name.length > 36) throw new YuzhicaiError(`Aliyun template name exceeds 36 characters: ${name}`, 2);
@@ -128,8 +139,17 @@ export function readTemplateCredentials(env: SecretEnvironment) {
   return { accessKeyId, accessKeySecret, ...(securityToken ? { securityToken } : {}) };
 }
 
+export function readTemplateRegistryAuth(build: AliyunTemplateSpec, env: SecretEnvironment) {
+  if (!build.registryAuth) return undefined;
+  return {
+    userName: build.registryAuth.username,
+    password: resolveSecret(build.registryAuth.password, env),
+  };
+}
+
 function aliyunApi(build: AliyunTemplateSpec, env: SecretEnvironment): TemplateApi {
   const credentials = readTemplateCredentials(env);
+  const registryAuth = readTemplateRegistryAuth(build, env);
   const sdk = require("@alicloud/sandbox20260820") as typeof import("@alicloud/sandbox20260820");
   const { $OpenApiUtil } = require("@alicloud/openapi-core") as typeof import("@alicloud/openapi-core");
   const client = new sdk.default(new $OpenApiUtil.Config({
@@ -158,9 +178,22 @@ function aliyunApi(build: AliyunTemplateSpec, env: SecretEnvironment): TemplateA
     },
 
     async create(request, fingerprint) {
+      const authenticatedRequest = registryAuth ? {
+        ...request,
+        runtimeConfig: {
+          ...request.runtimeConfig,
+          sandboxConfig: {
+            ...request.runtimeConfig.sandboxConfig,
+            registryConfig: {
+              ...request.runtimeConfig.sandboxConfig.registryConfig,
+              authConfig: registryAuth,
+            },
+          },
+        },
+      } : request;
       const { body } = await client.createTemplate(new sdk.CreateTemplateRequest({
         body: new sdk.CreateTemplateInput({
-          ...request,
+          ...authenticatedRequest,
           resourceTags: [new sdk.CreateTemplateInputResourceTags({ key: fingerprintTag, value: fingerprint })],
         }),
       }));
@@ -225,10 +258,13 @@ export class AliyunTemplateBuilder {
       throw new ProviderError(`Timed out waiting for Aliyun template ${alias} (${templateId}). Retry to continue waiting.`);
     } catch (error) {
       if (error instanceof YuzhicaiError || signal?.aborted) throw error;
+      const registryReference = this.build.registryAuth?.password;
+      const registryPassword = registryReference?.startsWith("env:") ? this.env[registryReference.slice(4)] : undefined;
       const secrets = [
         this.env.ALIBABA_CLOUD_ACCESS_KEY_ID?.trim(),
         this.env.ALIBABA_CLOUD_ACCESS_KEY_SECRET?.trim(),
         this.env.ALIBABA_CLOUD_SECURITY_TOKEN?.trim(),
+        registryPassword,
       ].filter((value): value is string => Boolean(value));
       throw new ProviderError(safeErrorMessage(error, secrets));
     } finally {
