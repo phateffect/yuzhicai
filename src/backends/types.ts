@@ -69,7 +69,7 @@ export interface Backend {
   restore(snapshot: SnapshotRef, options: SandboxOptions): Promise<SandboxRef>;
   exec(sandbox: SandboxRef, command: Command): Promise<ExecResult>;
   native?(sandbox: SandboxRef): unknown;
-  snapshot(sandbox: SandboxRef, id: string): Promise<SavedSnapshot>;
+  snapshot(sandbox: SandboxRef, id: string, name?: string): Promise<SavedSnapshot>;
   pendingSnapshotRef?(id: string): string;
   listOrphanSnapshots?(trackedRefs: ReadonlySet<string>, olderThan: number): Promise<string[]>;
   destroy(sandbox: SandboxRef): Promise<void>;

@@ -235,7 +235,7 @@ export class AliyunTemplateBuilder {
       const cached = !rebuild && stored?.fingerprint === fingerprint ? stored.templateId : undefined;
       const templateId = cached ?? await selectTemplate(api, build, fingerprint, rebuild);
 
-      const deadline = Date.now() + 20 * 60_000;
+      const deadline = Date.now() + this.build.buildTimeoutMs;
       do {
         signal?.throwIfAborted();
         const status = await api.status(templateId);
@@ -274,7 +274,7 @@ export class AliyunTemplateBuilder {
   }
 
   async #acquire(lease: LeaseInput, signal?: AbortSignal): Promise<void> {
-    const deadline = Date.now() + 20 * 60_000;
+    const deadline = Date.now() + this.build.buildTimeoutMs;
     do {
       signal?.throwIfAborted();
       const current = createLease(lease.resourceType, lease.resourceRef, lease.owner);

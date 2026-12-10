@@ -102,10 +102,16 @@ export async function runCli(
   });
 
   program.command("build")
-    .description("build a new version of each configured Aliyun sandbox template size")
+    .description("build the configured base image or a new version of each Aliyun sandbox template size")
+    .option("--base-image", "build the local image declared in [base-image]")
     .option("--backend <backend>", "backend ID")
-    .action(async (commandOptions: { backend?: string }) => {
+    .action(async (commandOptions: { baseImage?: boolean; backend?: string }) => {
       const current = await getRuntime(program.opts());
+      if (commandOptions.baseImage) {
+        if (commandOptions.backend) throw new YuzhicaiError("--backend cannot be combined with --base-image", 2);
+        output.data(await current.core.buildBaseImage(stderr));
+        return;
+      }
       output.data(await current.core.buildTemplate(commandOptions.backend));
     });
 

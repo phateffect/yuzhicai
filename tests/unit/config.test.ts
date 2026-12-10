@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -134,6 +134,76 @@ describe("parseConfig", () => {
     expect(config.authorization.gitlab?.env).toEqual({ GIT_CONFIG_COUNT: "1", DUMMY_PASSWORD: "not-a-secret" });
   });
 
+  it("parses and normalizes default hosts", () => {
+    const config = parseConfig({
+      defaults: { hosts: {
+        "192.168.1.11": ["BJU", "bju-ext-001"],
+        "2001:db8::11": ["v6"],
+      } },
+    });
+    expect(config.defaults.hosts).toEqual({
+      "192.168.1.11": ["bju", "bju-ext-001"],
+      "2001:db8::11": ["v6"],
+    });
+  });
+
+  it.each([
+    { defaults: { hosts: { "999.192.168.1.11": ["bju"] } } },
+    { defaults: { hosts: { "192.168.1.11\n10.0.0.1": ["bju"] } } },
+    { defaults: { hosts: { "192.168.1.11": [] } } },
+    { defaults: { hosts: { "192.168.1.11": ["bad host"] } } },
+    { defaults: { hosts: { "192.168.1.11": ["bju\nother"] } } },
+    { defaults: { hosts: { "192.168.1.11": ["bju\0other"] } } },
+  ])("rejects invalid or injectable default hosts %#", (input) => {
+    expect(() => parseConfig(input)).toThrow();
+  });
+
+  it("parses base image build declarations", () => {
+    const config = parseConfig({
+      "base-image": {
+        image: "registry.example.test/team/yuzhicai:1.8.0",
+        baseImage: "registry.example.test/runtime/base:v0.0.52",
+        engine: "podman",
+        platform: "linux/amd64",
+        miseDefaultTools: ["fd@10.5.2", "rg@16.0.0"],
+        proxy: "http://proxy.example.test:1080",
+        noProxy: "localhost,127.0.0.1",
+      },
+    });
+    expect(config["base-image"]).toEqual({
+      image: "registry.example.test/team/yuzhicai:1.8.0",
+      baseImage: "registry.example.test/runtime/base:v0.0.52",
+      engine: "podman",
+      platform: "linux/amd64",
+      dockerfile: "images/yuzhicai-pi/Dockerfile",
+      context: "images/yuzhicai-pi",
+      miseDefaultTools: ["fd@10.5.2", "rg@16.0.0"],
+      proxy: "http://proxy.example.test:1080",
+      noProxy: "localhost,127.0.0.1",
+    });
+  });
+
+  it("omits the build engine and fixes the platform to linux/amd64", () => {
+    const config = parseConfig({ "base-image": {
+      image: "yuzhicai-pi:local",
+      baseImage: "registry.example.test/runtime/base:v0.0.52",
+    } });
+    expect(config["base-image"]?.engine).toBeUndefined();
+    expect(config["base-image"]?.platform).toBe("linux/amd64");
+  });
+
+  it.each([
+    { image: "bad image", baseImage: "registry.example.test/base:latest" },
+    { image: "yuzhicai:test", baseImage: "registry.example.test/base:latest", platform: "linux/arm64" },
+    { image: "yuzhicai:test", baseImage: "registry.example.test/base:latest", miseDefaultTools: [] },
+    { image: "yuzhicai:test", baseImage: "registry.example.test/base:latest", miseDefaultTools: ["fd@latest bad"] },
+    { image: "yuzhicai:test", baseImage: "registry.example.test/base:latest", proxy: "http://user:secret@proxy.example.test" },
+    { image: "yuzhicai:test", baseImage: "registry.example.test/base:latest", proxy: "socks5://proxy.example.test" },
+    { image: "yuzhicai:test", baseImage: "registry.example.test/base:latest", noProxy: "localhost\nother" },
+  ])("rejects unsafe base image build declarations %#", (declaration) => {
+    expect(() => parseConfig({ "base-image": declaration })).toThrow();
+  });
+
   it("rejects removed prepareEnv declarations", () => {
     expect(() => parseConfig({
       projects: { app: { ...publicProject(), backends: [], prepareEnv: { MISE_LOG_LEVEL: "debug" } } },
@@ -235,6 +305,38 @@ describe("parseConfig", () => {
 });
 
 describe("ConfigStore", () => {
+  it("round-trips inline default hosts through TOML", async () => {
+    const store = new ConfigStore(join(await temporaryDirectory(), "config.toml"));
+    await writeFile(store.configFile, [
+      "[defaults]",
+      'hosts = { "192.168.1.11" = ["bju", "bju-ext-001"], "2001:db8::11" = ["v6"] }',
+      "",
+    ].join("\n"));
+    const config = await store.load();
+    expect(config.defaults.hosts).toEqual({
+      "192.168.1.11": ["bju", "bju-ext-001"],
+      "2001:db8::11": ["v6"],
+    });
+
+    await store.update(() => {});
+    expect(await store.load()).toEqual(config);
+    expect(await readFile(store.configFile, "utf8")).toContain("192.168.1.11");
+  });
+
+  it("round-trips a base image build declaration through TOML", async () => {
+    const store = new ConfigStore(join(await temporaryDirectory(), "config.toml"));
+    const config = parseConfig({
+      "base-image": {
+        image: "yuzhicai-pi:local",
+        baseImage: "registry.example.test/runtime/base:v0.0.52",
+        miseDefaultTools: ["fd@latest", "rg@latest", "pi@latest"],
+      },
+    });
+    await store.update((draft) => { Object.assign(draft, config); });
+    expect((await store.load())["base-image"]).toEqual(config["base-image"]);
+    expect(await readFile(store.configFile, "utf8")).toContain("[base-image]");
+  });
+
   it("round-trips a shared authorization and applies it to each referencing project", async () => {
     const store = new ConfigStore(join(await temporaryDirectory(), "config.toml"));
     const gitlab = {

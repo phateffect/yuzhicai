@@ -59,6 +59,7 @@ describe("PrepareEngine", () => {
     });
     expect(getSnapshotHead(db, "app", "local")?.snapshotId).toBe(descriptor.id);
     expect(backend.operations[0]).toBe("create");
+    expect(backend.snapshotNames).toEqual([`app-${descriptor.id}`]);
     expect(backend.operations.at(-1)).toBe("destroy:vm-1");
     expect(backend.commands.map(({ argv }) => argv)).toEqual(expect.arrayContaining([
       ["mise", "--yes", "trust"],
@@ -81,6 +82,38 @@ describe("PrepareEngine", () => {
       "restore", "snapshot", "destroy",
       "create", "snapshot", "destroy",
     ]);
+  });
+
+  it("configures default hosts before Git on clean and incremental prepares", async () => {
+    config.defaults.hosts = { "192.168.1.11": ["bju", "bju-ext-001"] };
+    await engine.prepare("app", "local");
+
+    const cleanHostsIndex = backend.commands.findIndex(({ label }) => label === "configure default hosts");
+    const cleanCloneIndex = backend.commands.findIndex(({ argv }) => argv[0] === "git" && argv[1] === "clone");
+    expect(cleanHostsIndex).toBeGreaterThanOrEqual(0);
+    expect(cleanHostsIndex).toBeLessThan(cleanCloneIndex);
+    expect(backend.commands[cleanHostsIndex]?.argv.at(-2)).toBe([
+      "# BEGIN YUZHICAI HOSTS",
+      "192.168.1.11 bju bju-ext-001",
+      "# END YUZHICAI HOSTS",
+    ].join("\n"));
+    expect(backend.commands[cleanHostsIndex]?.argv.at(-1)).toBe("/etc/hosts");
+    expect(backend.commands[cleanHostsIndex]?.argv[3]).toContain("sudo -n");
+
+    backend.commands.length = 0;
+    config.defaults.hosts = {
+      "192.168.1.11": ["replacement"],
+      "2001:db8::11": ["v6", "v6-ext"],
+    };
+    await engine.prepare("app", "local");
+
+    const incrementalHostsIndex = backend.commands.findIndex(({ label }) => label === "configure default hosts");
+    const fetchIndex = backend.commands.findIndex(({ argv }) => argv[0] === "git" && argv[1] === "fetch");
+    expect(incrementalHostsIndex).toBeGreaterThanOrEqual(0);
+    expect(incrementalHostsIndex).toBeLessThan(fetchIndex);
+    expect(backend.commands[incrementalHostsIndex]?.argv.at(-2)).toContain("192.168.1.11 replacement");
+    expect(backend.commands[incrementalHostsIndex]?.argv.at(-2)).toContain("2001:db8::11 v6 v6-ext");
+    expect(backend.commands[incrementalHostsIndex]?.argv.at(-2)).not.toContain("bju-ext-001");
   });
 
   it("merges common, selected authorization and project env for create, restore, exec and shell initialization", async () => {

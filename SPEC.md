@@ -401,6 +401,8 @@ yuzhicai 不理解这些操作的内部语义。
 
 环境按 `defaults.env`、项目 `authorizations` 顺序排列的 `authorization.env`、`project.env` 依次合并，后者覆盖前者。`NO_PROXY` 和 `no_proxy` 在合并后统一使用回环地址、用户配置与生效的 Header 注入主机的并集。同一有效环境用于 prepare、run、launch 和 detach 的 Sandbox 创建或恢复（Provider 支持时）、命令执行和 shell 初始化。`yzc run` 通过 `mise exec` 启动命令。预热将有效非机密环境与 mise 初始化写入快照中的用户 shell 配置。真实凭证由后端出站代理注入。
 
+`[defaults].hosts` 为所有项目声明静态域名映射，格式为 `hosts = { "192.168.1.11" = ["bju", "bju-ext-001"] }`。键必须是 IPv4 或 IPv6 地址，值是非空的精确 hostname 数组。Clean 和 Incremental Prepare 必须在 Git clone/fetch 前将映射写入 Sandbox 的 `/etc/hosts`，每个地址及其 hostname 占一行。目录可写时直接更新，否则使用非交互 `sudo -n`；权限不足会在 Git 前使 Prepare 失败。Yuzhicai 使用带起止标记的受管块幂等替换旧映射，保留非受管内容；配置移除后，下次 Prepare 清理该受管块。写入失败会使 Prepare 失败且不得发布 Snapshot。Resolve 和 Run 不单独刷新 hosts，而是使用 Snapshot 中保存的文件。
+
 ### 9.3 Prepare Contract
 
 prepare 必须：
@@ -652,9 +654,15 @@ Snapshot 不应包含真实认证凭证或持久化认证策略。
 backend = "local"
 network = "company"
 retention = 3
+hosts = { "192.168.1.11" = ["bju", "bju-ext-001"] }
 
 [defaults.env]
 HTTPS_PROXY = "http://proxy.example.com:1080"
+
+[base-image]
+image = "yuzhicai-pi:local"
+baseImage = "fc-e2b-registry.cn-beijing.cr.aliyuncs.com/runtime/base:v0.0.52"
+miseDefaultTools = ["fd@latest", "rg@latest", "pi@latest"]
 
 [backends.local]
 driver = "gondolin"
@@ -743,6 +751,8 @@ Create from Template
         │
 Apply Network Profile
         │
+Configure Default Hosts
+        │
 Git Clone
         │
 Checkout Default Branch
@@ -770,6 +780,8 @@ Cleanup Temporary Sandbox
 Restore Latest Snapshot
         │
 Apply Current Network Profile
+        │
+Configure Default Hosts
         │
 Git Fetch
         │
@@ -818,6 +830,8 @@ Snapshot 视为不可变制品。
 latest 是元数据指针，而不是可变 Snapshot。
 
 发布必须原子化。发布事务检查 Prepare 租约仍有效并属于当前任务。长时间 Provider 或 mise 操作期间续租。Snapshot Reference 和过期时间由 Backend 返回，Gondolin 负责本地 checkpoint 路径。
+
+Prepare 创建的阿里云 Provider Snapshot 使用 `<project>-<snapshot-id>` 显示名称，例如 `kt-mixer-0d4f1f93-864e-428d-935d-b1f22f5b03ab`。项目前缀统一为小写字母、数字和连字符，完整名称最多 63 个字符。内部 UUID、Provider Reference 和恢复行为不变，已有 Snapshot 不改名；Gondolin checkpoint 文件仍使用内部 UUID。
 
 禁止：
 
@@ -1047,7 +1061,9 @@ yzc inspect kt-mixer
 
 ### 15.2 Prepare
 
-`yzc build [--backend <id>]` 可显式构建并等待阿里云托管模板。
+`yzc build --base-image` 根据 `[base-image]` 使用 Docker 或 Podman 构建本地基础镜像。配置包括输出 `image`、`baseImage`、可选的 `engine` 覆盖、`dockerfile`、`context`、`miseDefaultTools`，以及可选的 `proxy`、`noProxy`。单个 `proxy` 同时用于 HTTP 和 HTTPS。平台固定为 `linux/amd64`，无需声明。未配置 `engine` 时依次通过 `docker info`、`podman info` 探测首个可用引擎。proxy 不接受嵌入凭证。相对 Dockerfile 和 context 路径按当前工作目录解析。该命令不推送镜像，也不创建阿里云模板。
+
+`yzc build [--backend <id>]` 可显式构建并等待阿里云托管模板。`[backends.<id>.build].buildTimeoutMs` 控制等待构建租约和 Provider ready 的最长时间，默认 `1200000` 毫秒。
 
 ```bash
 yzc prepare kt-mixer

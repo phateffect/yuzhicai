@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { z } from "zod";
 
 const projectIdSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]*$/, "project ID must be filesystem-safe");
@@ -5,6 +6,7 @@ const hostSchema = z.string().toLowerCase().refine(
   (value) => !value.includes("*") && /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(value),
   "expected an exact host without wildcards",
 );
+const ipAddressSchema = z.string().refine((value) => isIP(value) !== 0, "expected an IPv4 or IPv6 address");
 const secretReferenceSchema = z.string().regex(/^env:[A-Za-z_][A-Za-z0-9_]*$/, "secret must use env:VARIABLE_NAME");
 const absolutePathSchema = z.string().startsWith("/", "path rule must be absolute");
 const pathRuleSchema = z.strictObject({
@@ -27,12 +29,37 @@ const environmentValue = z.string().refine(
 );
 const literalEnvironmentSchema = z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), environmentValue);
 
+const buildArgumentSchema = z.string().regex(/^[^\s\x00-\x1f\x7f]+$/, "expected a non-empty value without whitespace or control characters");
+const buildPathSchema = z.string().min(1).refine((value) => !/[\x00-\x1f\x7f]/.test(value), "path must not contain control characters");
+const proxySchema = z.string().refine((value) => {
+  if (/[\x00-\x20\x7f]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}, "proxy must be an HTTP(S) URL without embedded credentials");
+
+const baseImageSchema = z.strictObject({
+  image: buildArgumentSchema,
+  baseImage: buildArgumentSchema,
+  engine: z.enum(["docker", "podman"]).optional(),
+  platform: z.literal("linux/amd64").default("linux/amd64"),
+  dockerfile: buildPathSchema.default("images/yuzhicai-pi/Dockerfile"),
+  context: buildPathSchema.default("images/yuzhicai-pi"),
+  miseDefaultTools: z.array(buildArgumentSchema).min(1).default(["fd@latest", "rg@latest", "pi@latest"]),
+  proxy: proxySchema.optional(),
+  noProxy: z.string().min(1).refine((value) => !/[\x00-\x1f\x7f]/.test(value), "noProxy must not contain control characters").optional(),
+});
+
 const defaultsSchema = z.strictObject({
   backend: z.string().min(1).optional(),
   network: z.string().min(1).optional(),
   retention: z.number().int().positive().default(3),
   concurrency: z.number().int().positive().default(4),
   env: literalEnvironmentSchema.optional(),
+  hosts: z.record(ipAddressSchema, z.array(hostSchema).min(1)).optional(),
 }).default({ retention: 3, concurrency: 4 });
 
 const gondolinBackendSchema = z.strictObject({
@@ -74,6 +101,7 @@ const aliyunTemplateSchema = z.strictObject({
   sizes: z.array(aliyunSizeSchema).min(1).refine((sizes) => new Set(sizes).size === sizes.length, "template sizes must be unique").optional(),
   env: literalEnvironmentSchema.optional(),
   diskGiB: z.number().int().positive().max(Math.floor(Number.MAX_SAFE_INTEGER / 1024)).default(15),
+  buildTimeoutMs: z.number().int().positive().default(20 * 60_000),
   image: z.string().min(1).optional(),
   prebuilt: z.boolean().optional(),
   registryAuth: z.strictObject({
@@ -208,6 +236,7 @@ const projectSchema = z.strictObject({
 
 const configSchema = z.strictObject({
   defaults: defaultsSchema,
+  "base-image": baseImageSchema.optional(),
   backends: z.record(z.string().min(1), backendSchema).default({}),
   "network-profiles": z.record(z.string().min(1), networkProfileSchema).default({}),
   authorization: z.record(z.string().min(1), authorizationSchema).default({}),
@@ -215,6 +244,7 @@ const configSchema = z.strictObject({
 });
 
 export type Config = z.output<typeof configSchema>;
+export type BaseImageSpec = z.output<typeof baseImageSchema>;
 export type ProjectSpec = z.output<typeof projectSchema>;
 export type BackendSpec = z.output<typeof backendSchema>;
 export type GondolinBackendSpec = z.output<typeof gondolinBackendSchema>;

@@ -50,6 +50,13 @@ describe("Aliyun E2B", () => {
     expect(sdk.deleteSnapshot).toHaveBeenCalledWith(saved.ref, expect.anything());
   });
 
+  it("uses a project-qualified provider snapshot name when supplied", async () => {
+    const { driver, sandbox } = fixture();
+    const source = await driver.create("coding-base", options);
+    await driver.snapshot(source, "local-id", "kt-mixer-local-id");
+    expect(sandbox.createSnapshot).toHaveBeenCalledWith(expect.objectContaining({ name: "kt-mixer-local-id" }));
+  });
+
   it("uses host-scoped HTTPS injection and removes it before snapshotting", async () => {
     const { driver, sdk, sandbox } = fixture();
     const credentials = { ...network, headers: { "git.example.com": { Authorization: "Basic first-value" } } };
@@ -111,7 +118,7 @@ describe("Aliyun E2B", () => {
   it("leaves egress to the managed VPC when the profile is empty", async () => {
     const { sdk, spec } = fixture();
     const build = {
-      region: "cn-beijing", teamId: "team-test", cpu: 2, memoryGiB: 8, diskGiB: 15, internetAccess: false,
+      region: "cn-beijing", teamId: "team-test", cpu: 2, memoryGiB: 8, diskGiB: 15, buildTimeoutMs: 1_200_000, internetAccess: false,
       vpc: { id: "vpc-a", vSwitchIds: ["vsw-a"], securityGroupId: "sg-a" },
     };
     const driver = new AliyunE2BDriver({ ...spec, build }, env, sdk, {
@@ -129,7 +136,7 @@ describe("Aliyun E2B", () => {
     const { sdk, spec } = fixture();
     const ensure = vi.fn().mockResolvedValue({ alias: "2c8g", templateId: "tmpl-vpc" });
     const build = {
-      region: "cn-beijing", teamId: "team-test", cpu: 2, memoryGiB: 8, diskGiB: 15, internetAccess: true,
+      region: "cn-beijing", teamId: "team-test", cpu: 2, memoryGiB: 8, diskGiB: 15, buildTimeoutMs: 1_200_000, internetAccess: true,
       vpc: { id: "vpc-a", vSwitchIds: ["vsw-a"], securityGroupId: "sg-a" },
     };
     const driver = new AliyunE2BDriver({ ...spec, build }, env, sdk, { ensure });

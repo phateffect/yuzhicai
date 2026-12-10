@@ -1,7 +1,7 @@
 import { Writable } from "node:stream";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, delimiter } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli, type CliRuntime } from "../../src/cli/main.js";
 import { ConfigStore } from "../../src/config/store.js";
@@ -106,6 +106,60 @@ describe("yzc CLI", () => {
     });
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ backend: "aliyun", alias: "2c8g", templateId: "tmpl-built" });
+  });
+
+  it("builds the configured base image through the dedicated build mode", async () => {
+    const buildBaseImage = vi.fn(async () => ({
+      image: "registry.example.test/team/yuzhicai:1.8.0", engine: "podman" as const, platform: "linux/amd64" as const,
+    }));
+    const result = await invoke(["build", "--base-image", "--json"], (runtime) => {
+      runtime.core.config["base-image"] = {
+        image: "registry.example.test/team/yuzhicai:1.8.0",
+        baseImage: "registry.example.test/runtime/base:v0.0.52",
+        engine: "podman", platform: "linux/amd64", dockerfile: "images/yuzhicai-pi/Dockerfile",
+        context: "images/yuzhicai-pi", miseDefaultTools: ["fd@latest", "rg@latest", "pi@latest"],
+      };
+      vi.spyOn(runtime.core, "buildBaseImage").mockImplementation(buildBaseImage);
+    });
+    expect(result.exitCode).toBe(0);
+    expect(buildBaseImage).toHaveBeenCalledOnce();
+    expect(JSON.parse(result.stdout)).toEqual({
+      image: "registry.example.test/team/yuzhicai:1.8.0", engine: "podman", platform: "linux/amd64",
+    });
+  });
+
+  it("keeps base image build logs off JSON stdout", async () => {
+    const bin = join(directory, "bin");
+    await mkdir(bin);
+    await writeFile(join(bin, "docker"), [
+      "#!/bin/sh",
+      "printf 'build-stdout\\n'",
+      "printf 'build-stderr\\n' >&2",
+      "",
+    ].join("\n"), { mode: 0o700 });
+    await store.update((draft) => {
+      draft["base-image"] = parseConfig({ "base-image": {
+        image: "yuzhicai-pi:test", baseImage: "registry.example.test/base:latest",
+      } })["base-image"];
+    });
+    vi.stubEnv("PATH", bin + delimiter + (process.env.PATH ?? ""));
+    try {
+      const result = await invoke(["build", "--base-image", "--json"]);
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({
+        image: "yuzhicai-pi:test", engine: "docker", platform: "linux/amd64",
+      });
+      expect(result.stderr).toContain("build-stdout");
+      expect(result.stderr).toContain("build-stderr");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("rejects combining base image and backend template build selection", async () => {
+    const result = await invoke(["build", "--base-image", "--backend", "aliyun"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("--base-image");
   });
 
   it("builds all configured sizes in order and reports their IDs", async () => {
