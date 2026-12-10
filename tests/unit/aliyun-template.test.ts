@@ -4,7 +4,7 @@ import { parseConfig, type AliyunTemplateSpec } from "../../src/config/schema.js
 import { createDatabase } from "../../src/db/database.js";
 
 const build: AliyunTemplateSpec = {
-  region: "cn-beijing", teamId: "team-test", cpu: 2, memoryGiB: 8, diskGiB: 15,
+  region: "cn-beijing", teamId: "team-test", cpu: 2, memoryGiB: 8, diskGiB: 15, buildTimeoutMs: 1_200_000,
   internetAccess: true, vpc: { id: "vpc-a", vSwitchIds: ["vsw-a"], securityGroupId: "sg-a" },
 };
 
@@ -27,6 +27,19 @@ describe("Aliyun managed templates", () => {
       ALIBABA_CLOUD_ACCESS_KEY_SECRET: "fixture-secret",
       ALIBABA_CLOUD_SECURITY_TOKEN: "fixture-token",
     })).toEqual({ accessKeyId: "fixture-id", accessKeySecret: "fixture-secret", securityToken: "fixture-token" });
+  });
+
+  it("defaults the template build timeout and accepts a positive override", () => {
+    const declaration = { region: "cn-beijing", teamId: "team-test", cpu: 1, memoryGiB: 1 };
+    expect(parseConfig({ backends: { cloud: {
+      driver: "e2b", provider: "aliyun", build: declaration,
+    } } }).backends.cloud).toMatchObject({ build: { buildTimeoutMs: 1_200_000 } });
+    expect(parseConfig({ backends: { cloud: {
+      driver: "e2b", provider: "aliyun", build: { ...declaration, buildTimeoutMs: 5000 },
+    } } }).backends.cloud).toMatchObject({ build: { buildTimeoutMs: 5000 } });
+    expect(() => parseConfig({ backends: { cloud: {
+      driver: "e2b", provider: "aliyun", build: { ...declaration, buildTimeoutMs: 0 },
+    } } })).toThrow();
   });
 
   it("derives the alias and builds a Gen2 template with resources, VPC and tool steps", () => {
@@ -196,6 +209,21 @@ describe("Aliyun managed templates", () => {
     await expect(service.ensure()).rejects.toThrow(/temporary transport failure/);
     await expect(service.ensure(undefined, undefined, { rebuild: true })).resolves.toMatchObject({ templateId: "tmpl-01" });
     expect(api.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("honors the configured template build timeout", async () => {
+    vi.useFakeTimers();
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    const api = {
+      list: vi.fn().mockResolvedValue([]),
+      create: vi.fn().mockResolvedValue("tmpl-slow"),
+      status: vi.fn().mockResolvedValue({ state: "building" }),
+    };
+    const service = new AliyunTemplateBuilder(db, { ...build, buildTimeoutMs: 1000 }, () => api);
+    const pending = service.ensure();
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(pending).rejects.toThrow(/Timed out waiting for Aliyun template/);
   });
 
   it("retains the previous ready template on failure and builds when the VPC changes", async () => {

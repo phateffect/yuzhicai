@@ -1,37 +1,27 @@
 ARG BASE_IMAGE=fc-e2b-registry.cn-beijing.cr.aliyuncs.com/runtime/base:v0.0.52
 FROM ${BASE_IMAGE}
 
-ARG PROXY
-ARG NO_PROXY
-ARG no_proxy
+ARG MISE_DEFAULT_TOOLS="fd@latest rg@latest pi@latest"
+ARG BUILD_HTTP_PROXY
+ARG BUILD_HTTPS_PROXY
+ARG BUILD_NO_PROXY
 
-RUN export HTTP_PROXY="${PROXY:-}" HTTPS_PROXY="${PROXY:-}" \
-           http_proxy="${PROXY:-}" https_proxy="${PROXY:-}" \
- && apt-get \
-      -o Acquire::http::Proxy="${PROXY:-}" \
-      -o Acquire::https::Proxy="${PROXY:-}" \
-      update \
- && DEBIAN_FRONTEND=noninteractive apt-get \
-      -o Acquire::http::Proxy="${PROXY:-}" \
-      -o Acquire::https::Proxy="${PROXY:-}" \
-      install -y --no-install-recommends \
+RUN export HTTP_PROXY="${BUILD_HTTP_PROXY:-}" HTTPS_PROXY="${BUILD_HTTPS_PROXY:-}" \
+           http_proxy="${BUILD_HTTP_PROXY:-}" https_proxy="${BUILD_HTTPS_PROXY:-}" \
+           NO_PROXY="${BUILD_NO_PROXY:-}" no_proxy="${BUILD_NO_PROXY:-}" \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl docker.io docker-cli docker-compose extrepo iptables \
  && extrepo enable mise \
- && apt-get \
-      -o Acquire::http::Proxy="${PROXY:-}" \
-      -o Acquire::https::Proxy="${PROXY:-}" \
-      update \
- && DEBIAN_FRONTEND=noninteractive apt-get \
-      -o Acquire::http::Proxy="${PROXY:-}" \
-      -o Acquire::https::Proxy="${PROXY:-}" \
-      install -y --no-install-recommends mise \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mise \
  && usermod -aG docker user \
  && rm -rf /var/lib/apt/lists/*
 
 ENV PATH="/home/user/.local/share/mise/shims:${PATH}"
 
 RUN sudo -u user -H env \
-      HTTP_PROXY="${PROXY:-}" HTTPS_PROXY="${PROXY:-}" \
-      http_proxy="${PROXY:-}" https_proxy="${PROXY:-}" \
-      NO_PROXY="${NO_PROXY:-}" no_proxy="${no_proxy:-${NO_PROXY:-}}" \
-      /usr/bin/mise use -g fd@latest rg@latest pi@latest
+      HTTP_PROXY="${BUILD_HTTP_PROXY:-}" HTTPS_PROXY="${BUILD_HTTPS_PROXY:-}" \
+      http_proxy="${BUILD_HTTP_PROXY:-}" https_proxy="${BUILD_HTTPS_PROXY:-}" \
+      NO_PROXY="${BUILD_NO_PROXY:-}" no_proxy="${BUILD_NO_PROXY:-}" \
+      /usr/bin/mise use -g ${MISE_DEFAULT_TOOLS}

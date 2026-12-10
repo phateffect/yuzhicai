@@ -31,6 +31,43 @@ export function miseCommands(project: ProjectSpec): string[][] {
 }
 
 
+const managedHostsBegin = "# BEGIN YUZHICAI HOSTS";
+const managedHostsEnd = "# END YUZHICAI HOSTS";
+
+const updateHosts = `
+  hosts=$2
+  temporary=$(mktemp "$hosts.yuzhicai.XXXXXX")
+  trap 'rm -f "$temporary"' EXIT
+  awk '
+    $0 == "${managedHostsBegin}" { managed = 1; next }
+    $0 == "${managedHostsEnd}" && managed { managed = 0; next }
+    !managed { print }
+  ' "$hosts" > "$temporary"
+  if [ -n "$1" ]; then
+    printf '%s\\n' "$1" >> "$temporary"
+  fi
+  chmod 0644 "$temporary"
+  mv -f "$temporary" "$hosts"
+  trap - EXIT
+`;
+
+const updateHostsWithPrivileges = `
+  directory=$(dirname "$3")
+  if [ -w "$directory" ]; then
+    exec sh -eu -c "$1" yuzhicai "$2" "$3"
+  fi
+  exec sudo -n sh -eu -c "$1" yuzhicai "$2" "$3"
+`;
+
+export function hostsInitialization(hosts: Record<string, string[]> | undefined, hostsFile = "/etc/hosts"): Command {
+  const entries = Object.entries(hosts ?? {}).map(([address, names]) => [address, ...names].join(" "));
+  const block = entries.length ? [managedHostsBegin, ...entries, managedHostsEnd].join("\n") : "";
+  return {
+    argv: ["sh", "-eu", "-c", updateHostsWithPrivileges, "yuzhicai", updateHosts, block, hostsFile],
+    label: "configure default hosts",
+  };
+}
+
 export function workspaceCommands(
   project: ProjectSpec,
   source: { clone: true } | { clone: false; ref?: string },

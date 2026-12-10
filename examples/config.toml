@@ -2,9 +2,21 @@
 backend = "aliyun"
 retention = 3
 
+# Optional static hostname mappings written to the sandbox /etc/hosts during prepare.
+# hosts = { "192.168.1.11" = ["bju", "bju-ext-001"] }
+
 # Optional non-secret variables for every project's prepare and runtime.
 # [defaults.env]
 # HTTPS_PROXY = "http://proxy.example.com:1080"
+
+[base-image]
+image = "yuzhicai-pi:local"
+baseImage = "fc-e2b-registry.cn-beijing.cr.aliyuncs.com/runtime/base:v0.0.52"
+miseDefaultTools = ["fd@latest", "rg@latest", "pi@latest"]
+# Optional override; auto-detects Docker then Podman when omitted.
+# engine = "podman"
+# proxy = "http://proxy.example.com:1080"
+# noProxy = "localhost,127.0.0.1"
 
 [backends.aliyun]
 driver = "e2b"
@@ -20,6 +32,7 @@ teamId = "replace-with-team-id"
 # The first size is used by prepare. yzc build builds the whole list.
 sizes = ["2c8g", "1c2g"]
 diskGiB = 15
+# buildTimeoutMs = 1200000
 
 [backends.aliyun.build.env]
 MISE_LOG_LEVEL = "info"

@@ -15,7 +15,7 @@ import { JobLogger } from "../jobs/logger.js";
 import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.js";
 import { reusableHead, snapshotSource } from "../snapshots/source.js";
 import { safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
-import { workspaceCommands } from "./commands.js";
+import { hostsInitialization, workspaceCommands } from "./commands.js";
 import { projectEnvironment, shellInitialization } from "./environment.js";
 
 export interface PrepareEngineOptions {
@@ -29,6 +29,12 @@ export interface PrepareEngineOptions {
 
 export interface PrepareOptions {
   clean?: boolean;
+}
+
+function providerSnapshotName(projectId: string, snapshotId: string): string {
+  const suffix = `-${snapshotId}`;
+  const prefix = projectId.replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
+  return prefix.slice(0, 63 - suffix.length).replace(/-+$/g, "") + suffix;
 }
 
 export class PrepareEngine {
@@ -93,6 +99,7 @@ export class PrepareEngine {
         createdAt: new Date().toISOString(), expiresAt: null, metadata: "{}",
       }).id;
 
+      await this.#execute(backend, sandbox, { ...hostsInitialization(this.options.config.defaults.hosts), env }, jobId, lease, logger);
       for (const command of workspaceCommands(project, previous ? { clone: false } : { clone: true }, backendSpec.driver === "e2b" && secrets.length > 0)) {
         await this.#execute(backend, sandbox, { ...command, env }, jobId, lease, logger);
       }
@@ -113,7 +120,7 @@ export class PrepareEngine {
         pendingId = insertSnapshot(this.options.db, { ...row, providerSnapshotRef: reservedRef }).id;
       }
       await this.#step("snapshot", jobId, lease, logger);
-      nativeSnapshot = await backend.snapshot(sandbox, snapshotId);
+      nativeSnapshot = await backend.snapshot(sandbox, snapshotId, providerSnapshotName(projectId, snapshotId));
       const sourceTerminated = backend.capabilities().snapshotTerminatesSource;
       if (sourceTerminated) sandbox = undefined;
       const artifact = { providerSnapshotRef: nativeSnapshot.ref, expiresAt: nativeSnapshot.expiresAt ?? null };

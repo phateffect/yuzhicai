@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import PQueue from "p-queue";
 import type { Backend, Command, SandboxRef } from "../backends/types.js";
 import { BackendRegistry } from "../backends/registry.js";
-import { projectNetworkProfile, type Config, type ProjectSpec } from "../config/schema.js";
+import { projectNetworkProfile, type BaseImageSpec, type Config, type ProjectSpec } from "../config/schema.js";
 import type { ConfigStore } from "../config/store.js";
 import type { AppDatabase } from "../db/database.js";
 import { createJob, updateJob } from "../db/jobs.js";
@@ -11,6 +11,7 @@ import { acquireSnapshotRestore } from "../db/snapshots.js";
 import { registerManagedSandbox, updateManagedSandbox } from "../db/sandboxes.js";
 import { JobLogger } from "../jobs/logger.js";
 import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.js";
+import { buildBaseImage as buildImage, type BaseImageBuildResult } from "../images/base.js";
 import { safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 import { PrepareEngine, type PrepareOptions } from "../prepare/engine.js";
 import { workspaceCommands } from "../prepare/commands.js";
@@ -29,6 +30,7 @@ export interface YuzhicaiOptions {
   jobsDir: string;
   env?: SecretEnvironment;
   signal?: AbortSignal;
+  imageBuilder?: (build: BaseImageSpec, signal: AbortSignal | undefined) => Promise<BaseImageBuildResult>;
 }
 
 export interface ProjectOptions {
@@ -102,6 +104,13 @@ export class Yuzhicai {
     this.options.config = await this.options.store.update((config) => {
       delete config.projects[id];
     });
+  }
+
+  async buildBaseImage(stderr: NodeJS.WritableStream = process.stderr): Promise<BaseImageBuildResult> {
+    const build = this.options.config["base-image"];
+    if (!build) throw new YuzhicaiError("Declare [base-image] before using build --base-image", 2);
+    if (this.options.imageBuilder) return this.options.imageBuilder(build, this.options.signal);
+    return buildImage(build, this.options.signal, undefined, stderr);
   }
 
   async buildTemplate(backendId = this.options.config.defaults.backend) {

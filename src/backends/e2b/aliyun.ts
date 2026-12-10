@@ -203,7 +203,7 @@ export class AliyunE2BDriver implements Backend {
     }, undefined, secretValues);
   }
 
-  async snapshot(ref: SandboxRef, id: string): Promise<SavedSnapshot> {
+  async snapshot(ref: SandboxRef, id: string, name?: string): Promise<SavedSnapshot> {
     const attachment = this.#sandbox(ref);
     return this.#call(async () => {
       if (attachment.snapshotNetwork) {
@@ -211,7 +211,7 @@ export class AliyunE2BDriver implements Backend {
         delete attachment.snapshotNetwork;
       }
       const expiresAt = new Date(Date.now() + snapshotLifetimeMs).toISOString();
-      const snapshot = await attachment.sandbox.createSnapshot({ name: `yzc-${id}`, requestTimeoutMs: 120_000 });
+      const snapshot = await attachment.sandbox.createSnapshot({ name: name ?? `yzc-${id}`, requestTimeoutMs: 120_000 });
       if (!snapshot.snapshotId) throw new Error("Aliyun E2B did not return a snapshot ID");
       return { ref: snapshot.snapshotId, expiresAt };
     }, undefined, attachment.secretValues);

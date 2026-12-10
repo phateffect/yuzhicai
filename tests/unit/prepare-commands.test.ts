@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { cloneCommand, fetchCommand, miseCommands, resetCommand } from "../../src/prepare/commands.js";
+import { cloneCommand, fetchCommand, hostsInitialization, miseCommands, resetCommand } from "../../src/prepare/commands.js";
 import { shellInitialization } from "../../src/prepare/environment.js";
 
 const project = {
@@ -38,6 +38,80 @@ describe("prepare commands", () => {
       ["mise", "install"],
       ["mise", "run", "prepare"],
     ]);
+  });
+
+  it("idempotently replaces only the managed hosts block", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "yzc-hosts-"));
+    try {
+      const hostsFile = join(directory, "hosts");
+      const original = "127.0.0.1 localhost\n10.0.0.8 existing\n";
+      await writeFile(hostsFile, original);
+      const run = (hosts: Record<string, string[]> | undefined) => {
+        const { argv: [executable, ...args] } = hostsInitialization(hosts, hostsFile);
+        execFileSync(executable!, args);
+      };
+      const block = (...entries: string[]) => [
+        "# BEGIN YUZHICAI HOSTS",
+        ...entries,
+        "# END YUZHICAI HOSTS",
+      ].join("\n") + "\n";
+
+      const hosts = {
+        "192.168.1.11": ["bju", "bju-ext-001"],
+        "2001:db8::11": ["v6", "v6-ext"],
+      };
+      run(hosts);
+      const configured = original + block("192.168.1.11 bju bju-ext-001", "2001:db8::11 v6 v6-ext");
+      expect(await readFile(hostsFile, "utf8")).toBe(configured);
+
+      run(hosts);
+      expect(await readFile(hostsFile, "utf8")).toBe(configured);
+
+      run({ "192.168.1.11": ["replacement"] });
+      expect(await readFile(hostsFile, "utf8")).toBe(original + block("192.168.1.11 replacement"));
+
+      run(undefined);
+      expect(await readFile(hostsFile, "utf8")).toBe(original);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("uses non-interactive sudo for a protected hosts file", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "yzc-hosts-sudo-"));
+    const protectedDirectory = join(directory, "protected");
+    try {
+      await mkdir(protectedDirectory);
+      const hostsFile = join(protectedDirectory, "hosts");
+      await writeFile(hostsFile, "127.0.0.1 localhost\n");
+      const bin = join(directory, "bin");
+      await mkdir(bin);
+      const sudoArgs = join(directory, "sudo-args");
+      await writeFile(join(bin, "sudo"), [
+        "#!/bin/sh",
+        'printf "%s\\n" "$@" > "$SUDO_ARGS_FILE"',
+        "shift",
+        'chmod u+w "$PROTECTED_DIRECTORY" "$PROTECTED_HOSTS"',
+        'exec "$@"',
+        "",
+      ].join("\n"), { mode: 0o700 });
+      await chmod(hostsFile, 0o444);
+      await chmod(protectedDirectory, 0o555);
+
+      const { argv: [executable, ...args] } = hostsInitialization({ "192.168.1.11": ["bju"] }, hostsFile);
+      execFileSync(executable!, args, { env: {
+        ...process.env,
+        PATH: bin + delimiter + (process.env.PATH ?? ""),
+        SUDO_ARGS_FILE: sudoArgs,
+        PROTECTED_DIRECTORY: protectedDirectory,
+        PROTECTED_HOSTS: hostsFile,
+      } });
+      expect(await readFile(sudoArgs, "utf8")).toContain("sh\n-eu\n-c\n");
+      expect(await readFile(hostsFile, "utf8")).toContain("192.168.1.11 bju");
+    } finally {
+      await chmod(protectedDirectory, 0o755).catch(() => undefined);
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("persists a sourceable shell profile and installs its hook once", async () => {

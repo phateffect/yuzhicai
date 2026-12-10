@@ -14,6 +14,7 @@ export class FakeBackend implements Backend {
   readonly commands: Command[] = [];
   readonly destroyed: string[] = [];
   readonly deletedSnapshots: string[] = [];
+  readonly snapshotNames: Array<string | undefined> = [];
   execHandler: (command: Command) => ExecResult | Promise<ExecResult> = (command) => ({
     exitCode: 0,
     stdout: command.argv.includes("rev-parse") ? "a82f9c1\n" : "",
@@ -63,8 +64,9 @@ export class FakeBackend implements Backend {
 
   pendingSnapshotRef?: (id: string) => string;
 
-  async snapshot(sandbox: SandboxRef, id: string): Promise<SavedSnapshot> {
+  async snapshot(sandbox: SandboxRef, id: string, name?: string): Promise<SavedSnapshot> {
     this.operations.push(`snapshot:${sandbox.id}`);
+    this.snapshotNames.push(name);
     return { ref: `fake-snapshot:${id}` };
   }
 

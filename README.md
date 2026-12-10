@@ -52,7 +52,7 @@ Aliyun templates work without a network profile. Agent Sandbox endpoints support
 
 ### Build an Aliyun template
 
-Configure `[backends.aliyun.build]` with `region`, `teamId` and either `sizes = ["1c1g", "1c2g"]` or a single `cpu` and `memoryGiB` pair. Optional `diskGiB` defaults to 15. The builder uses the regional official MicroVM base image by default. It installs Git, curl, CA certificates, the Docker CLI and daemon, iptables and extrepo, then enables the external mise apt repository and installs mise. Set `image` to override the base with a compatible Linux amd64 image. See the [managed template example](examples/config.toml).
+Configure `[backends.aliyun.build]` with `region`, `teamId` and either `sizes = ["1c1g", "1c2g"]` or a single `cpu` and `memoryGiB` pair. Optional `diskGiB` defaults to 15. `buildTimeoutMs` defaults to `1200000` (20 minutes) and limits both waiting for another template build's lease and waiting for the provider to report `ready`; increase it for slow builds. The builder uses the regional official MicroVM base image by default. It installs Git, curl, CA certificates, the Docker CLI and daemon, iptables and extrepo, then enables the external mise apt repository and installs mise. Set `image` to override the base with a compatible Linux amd64 image. See the [managed template example](examples/config.toml).
 
 If the template needs a VPC, set its ID, vSwitch IDs and security group ID in `[backends.aliyun.build.vpc]`. These settings bind the VPC at sandbox runtime. Build steps need outbound access to the Debian repositories and the external mise apt repository. VPC routes, security group and the template's `internetAccess` setting govern egress. Optional `allowed` and `denied` rules further restrict access on create and restore. Existing profiles can still use `allowedInternal` as the allowlist when `allowed` is omitted. [Aliyun VPC configuration](https://help.aliyun.com/zh/agent-sandbox/vpc-network-configuration-1)
 
@@ -76,6 +76,21 @@ password = "env:REGISTRY_PASSWORD"
 
 For a VPC-only private registry, the registry network uses the template VPC, security group and first sorted vSwitch from `build.vpc`. The password is resolved before any template API call, sent only in the authenticated create request, and excluded from the request fingerprint and resource tags. Aliyun encrypts it on the server side. No TLS verification bypass is enabled.
 
+The bundled `images/yuzhicai-pi/Dockerfile` is built through the independent `[base-image]` declaration. This example shows the main fields; optional proxy values must not contain credentials:
+
+```toml
+[base-image]
+image = "yuzhicai-pi:local"
+baseImage = "fc-e2b-registry.cn-beijing.cr.aliyuncs.com/runtime/base:v0.0.52"
+miseDefaultTools = ["fd@13.0.0", "rg@15.1.0", "pi@1.8.0"]
+proxy = "http://proxy.example.com:1080"
+noProxy = "localhost,127.0.0.1"
+```
+
+Run `yzc build --base-image` from the repository root. `image` is the output tag, while `baseImage` supplies Dockerfile's `BASE_IMAGE`. When `engine` is omitted, yuzhicai probes `docker info` first and then `podman info`, using the first available engine; set `engine` to force a specific one. The platform is fixed to `linux/amd64` and does not need to be declared. The tool list defaults to `["fd@latest", "rg@latest", "pi@latest"]`. `dockerfile` and `context` default to `images/yuzhicai-pi/Dockerfile` and `images/yuzhicai-pi`; relative values are resolved from the current working directory. The command builds only the local image: it does not push, create an Aliyun template, or change the existing `yzc build --backend …` behavior.
+
+The optional `proxy` value maps to both `BUILD_HTTP_PROXY` and `BUILD_HTTPS_PROXY`, while `noProxy` maps to `BUILD_NO_PROXY`. The Dockerfile explicitly exports them as uppercase and lowercase proxy variables for apt and the user-global mise installation. This works with both Docker BuildKit and Podman/Buildah, including base images that define empty proxy environment variables. Proxy values are not persisted as runtime environment variables; because custom build arguments can appear in build history, the proxy URL must not contain credentials.
+
 Templates add the default user to the `docker` group. If the Docker daemon is not already running, start it with `sudo -n dockerd`. When image pulls require a proxy, pass non-secret `HTTP_PROXY` and `HTTPS_PROXY` values to `dockerd` itself; setting them only for the Docker CLI does not configure the daemon's pull network. Build-step environment values are not runtime daemon configuration.
 
 Template management requires explicit RAM credentials in `ALIBABA_CLOUD_ACCESS_KEY_ID` and `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, plus `ALIBABA_CLOUD_SECURITY_TOKEN` for STS. The RAM identity needs `sandbox:CreateTemplate`, `sandbox:GetTemplate` and `sandbox:ListTemplates`. The existing `E2B_*` variables authenticate sandbox operations. If you keep these locally in `.env`, load it explicitly with `node --env-file=.env`. [Aliyun template OpenAPI](https://help.aliyun.com/zh/agent-sandbox/build-and-manage-custom-templates-with-code)
@@ -88,6 +103,15 @@ mise run prepare
 ```
 
 yuzhicai does not infer languages or package managers. The project owns those tasks. The Gondolin driver sets `tmpfs: {}` by default so normal scratch paths are captured by disk checkpoints; project state in external VFS mounts is not captured.
+
+Configure static hostname mappings for every project in `[defaults].hosts`. Each IPv4 or IPv6 address maps to a non-empty list of exact hostnames:
+
+```toml
+[defaults]
+hosts = { "192.168.1.11" = ["bju", "bju-ext-001"] }
+```
+
+Clean and incremental prepare update a marked yuzhicai block in the sandbox `/etc/hosts` before Git clone or fetch, producing a line such as `192.168.1.11 bju bju-ext-001`. The update runs directly when its directory is writable and otherwise uses non-interactive `sudo -n`; insufficient privileges fail prepare before Git. Repeated prepares replace that block without duplicates and preserve all unmanaged entries. Removing the configuration clears the block on the next prepare. Only prepare refreshes these mappings; resolve and run use the hosts file captured in the restored snapshot.
 
 Set non-secret process variables for prepare and runtime in `[defaults.env]` for every project or in a project's `env` table for one project.
 
@@ -175,6 +199,8 @@ node dist/cli/main.js prepare mise --clean
 node dist/cli/main.js prepare mise
 node dist/cli/main.js prepare --all --concurrency 2
 ```
+
+Prepare gives new Aliyun provider snapshots a project-qualified display name, `<project>-<snapshot-id>` such as `kt-mixer-0d4f1f93-864e-428d-935d-b1f22f5b03ab`. The project prefix is normalized to lowercase letters, digits and hyphens, and the full name is capped at 63 characters. Internal UUIDs, provider references and restore behavior are unchanged; existing snapshots are not renamed. Gondolin checkpoint filenames continue to use the internal UUID.
 
 Snapshots and native consumption:
 

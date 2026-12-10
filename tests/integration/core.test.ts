@@ -133,6 +133,26 @@ describe("Yuzhicai environment consumption", () => {
     expect(backend.commands.findLast(({ argv }) => argv[1] === "clone")?.argv).toContain(value);
   });
 
+  it("rejects snapshot reuse after the managed base image changes", async () => {
+    const managed = (image: string) => parseConfig({ backends: { cloud: {
+      driver: "e2b", provider: "aliyun", build: {
+        region: "cn-beijing", teamId: "team", cpu: 1, memoryGiB: 1, image, prebuilt: true,
+      },
+    } } }).backends.cloud!;
+    config.backends.cloud = managed("registry.example.test/team/yuzhicai:1");
+    config.defaults.backend = "cloud";
+    config.projects.app!.backends = ["cloud"];
+
+    const first = await core.prepare("app");
+    config.backends.cloud = managed("registry.example.test/team/yuzhicai:2");
+    const replacement = await core.prepare("app");
+
+    expect(replacement.id).not.toBe(first.id);
+    expect(backend.operations.map((operation) => operation.split(":")[0])).toEqual([
+      "create", "snapshot", "destroy", "create", "snapshot", "destroy",
+    ]);
+  });
+
   it("launches an initialized native handle and transfers disposal ownership", async () => {
     seedSnapshot();
     const environment = await core.launch({ project: "app", ref: "feature/demo" });
