@@ -26,6 +26,19 @@ afterEach(() => {
 });
 
 describe("Aliyun managed templates", () => {
+  it("redacts the configured credential values in provider errors", async () => {
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    const spec = { ...build, accessKeyId: "env:CUSTOM_ID", accessKeySecret: "env:CUSTOM_SECRET" };
+    const env = { CUSTOM_ID: "fixture-custom-id", CUSTOM_SECRET: " fixture-custom-secret " };
+    const api = {
+      list: vi.fn().mockRejectedValue(new Error("provider detail: fixture-custom-id fixture-custom-secret")),
+      create: vi.fn(), status: vi.fn(),
+    };
+    const builder = new AliyunTemplateBuilder(db, spec, () => api, env);
+    await expect(builder.ensure()).rejects.toThrow("provider detail: [REDACTED] [REDACTED]");
+  });
+
   it("requires an explicit AccessKey pair and accepts an optional STS token or a literal ID", () => {
     const missing = "Missing Aliyun template build credential";
     expect(() => readTemplateCredentials(build, { E2B_API_KEY: "fixture" })).toThrow(`${missing}: env:ALIBABA_CLOUD_ACCESS_KEY_ID`);

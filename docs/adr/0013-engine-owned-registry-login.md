@@ -12,8 +12,8 @@ No registry credential becomes a build argument, an image layer or a process arg
 
 A login performed into a temporary credential directory would let the push work but not the build, which pulls the base image with the engine's own configuration. Using the user's existing login everywhere is simpler, needs no secret handling in yuzhicai, and matches how the image is pulled while a template is built.
 
-Docker has no query for login state. yuzhicai reads `config.json` for a stored `auth` entry and, when a credential store or helper is configured, asks `docker-credential-<helper>` for the registry and keeps only whether a username came back. Podman answers `login --get-login` directly.
+Docker has no query for login state. For Docker, `jq` reads `config.json` and passes only a login-presence flag and the selected helper name to yuzhicai. A configured helper takes precedence and is queried with `docker-credential-<helper> list`, which returns registry names and usernames. Podman answers `login --get-login` directly.
 
 ## Consequences
 
-A missing or expired login fails before the long build with an actionable message, and a push can still fail later when the provider rejects the stored login. Credential helpers that prompt or are missing from `PATH` count as not logged in. The check is skipped for `--no-push`. These paths are covered by scripted doubles and a Podman 6.0.2 probe on the development host; see `docs/capability-validation.md`.
+A missing stored login fails before the long build with an actionable message. The registry can still reject an expired or unauthorized login when pushing. Docker preflight requires `jq` and a configured helper must support `list`. The check is skipped for `--no-push`. Coverage and the Podman host probe are recorded in [capability validation](../capability-validation.md).

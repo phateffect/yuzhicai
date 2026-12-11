@@ -77,7 +77,7 @@ YZC_RUN_ALIYUN_CONTRACT=1 mise exec -- pnpm exec vitest run tests/contract
 The following are covered by unit and integration doubles only and still need real Provider evidence:
 
 - Two-phase delivery ([ADR 0012](adr/0012-two-phase-sandbox-delivery.md)): `applyNetwork` clears the live sandbox's rules with `updateNetwork` and then applies the runtime phase. The E2B SDK documents an atomic replacement and a live probe accepted host-only rules on update, but clearing and re-injecting credentials on a running Aliyun sandbox has not been exercised against the Provider.
-- Registry login check ([ADR 0013](adr/0013-engine-owned-registry-login.md)): Docker's `config.json` and credential-helper lookup and `podman login --get-login`. The Podman query was confirmed on the development host with Podman 6.0.2, which exits 125 with `not logged into <registry>` and prints the username with exit 0; the Docker paths ran only against scripted doubles.
+- Registry login check ([ADR 0013](adr/0013-engine-owned-registry-login.md)): a `jq` query that returns Docker login metadata and a credential-helper `list` query and `podman login --get-login`. The Podman query was confirmed on the development host with Podman 6.0.2, which exits 125 with `not logged into <registry>` and prints the username with exit 0; the Docker paths ran only against scripted doubles.
 - Image push followed by a template build from `[backend.image].tag`.
 - RAM credentials referenced from configuration (`aliyunAccessKeyId`, `aliyunAccessKeySecret`) for template OpenAPI calls, including rejection before any call when one is missing.
 - Snapshot-phase and runtime-phase authorization selection and `availableInRuntime`.

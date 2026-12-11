@@ -89,11 +89,9 @@ async function fakeEngines() {
   for (const name of ["docker", "podman"]) await writeFile(join(bin, name), engine, { mode: 0o700 });
   await writeFile(join(bin, "docker-credential-yzc-test"), [
     "#!/bin/sh",
-    'server=$(cat)',
-    'printf "helper:%s\\n" "$server" >> "$YZC_ENGINE_LOG"',
-    'if [ "$server" = "$YZC_FAKE_SERVER" ]; then printf \'{"ServerURL":"%s","Username":"reader","Secret":"helper-canary"}\\n\' "$server"; exit 0; fi',
-    'printf "credentials not found\\n" >&2',
-    "exit 1",
+    'printf "helper:%s\\n" "$1" >> "$YZC_ENGINE_LOG"',
+    '[ "$1" = "list" ] || exit 1',
+    'printf \'{"%s":"reader"}\\n\' "$YZC_FAKE_SERVER"',
     "",
   ].join("\n"), { mode: 0o700 });
   vi.stubEnv("PATH", bin + delimiter + (process.env.PATH ?? ""));
@@ -219,6 +217,7 @@ describe("registry login", () => {
     expect(imageRegistryHost("registry:5000/team/yuzhicai:1")).toBe("registry:5000");
     expect(imageRegistryHost("team/yuzhicai:1.8.0")).toBeUndefined();
     expect(imageRegistryHost("yuzhicai:local")).toBeUndefined();
+    expect(imageRegistryHost("yuzhicai.dev:local")).toBeUndefined();
   });
 
   it("asks podman for the logged-in user of the registry", async () => {
@@ -248,6 +247,7 @@ describe("registry login", () => {
 
     await engines.dockerConfig({ auths: { "https://index.docker.io/v1/": { auth: "dTpQ" } } });
     expect(await registryLogin("docker", undefined)).toBe(true);
+    expect(await registryLogin("docker", "docker.io")).toBe(true);
     expect(await engines.lines()).toEqual([]);
   });
 
@@ -265,14 +265,7 @@ describe("registry login", () => {
     await engines.dockerConfig({ auths: {}, credsStore: "yzc-test", credHelpers: { "quay.io": "yzc-test" } });
     expect(await registryLogin("docker", "quay.io")).toBe(true);
     expect(await registryLogin("docker", "registry.example.test")).toBe(false);
-    // Each call asks the helper for the registry, or for Docker Hub's index URL.
-    expect((await engines.lines()).map((line) => line.slice("helper:".length))).toEqual([
-      "registry.example.test",
-      "https://index.docker.io/v1/",
-      "quay.io",
-      "quay.io",
-      "registry.example.test",
-    ]);
+    expect(await engines.lines()).toEqual(Array<string>(5).fill("helper:list"));
   });
 
   it("fails a missing or unusable helper closed and explains the fix", async () => {

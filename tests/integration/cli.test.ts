@@ -123,6 +123,21 @@ async function fakePodman(loggedIn: boolean) {
 }
 
 describe("yzc CLI", () => {
+  it("builds a local image through the default runtime", async () => {
+    const engineLog = await fakePodman(false);
+    await store.update((draft) => {
+      draft.backend!.image = { tag: "example.test/app:local", engine: "podman", push: true, extraMiseTools: [] };
+    });
+    const stdout = capture();
+    const stderr = capture();
+    const exitCode = await runCli([
+      "--config", store.configFile, "--state", directory, "--json", "build", "--image", "--no-push",
+    ], { stdout: stdout.stream, stderr: stderr.stream });
+    expect(exitCode, stderr.text()).toBe(0);
+    expect(JSON.parse(stdout.text())).toMatchObject({ image: { pushed: false } });
+    expect(await engineLog()).toEqual([expect.stringMatching(/^args: \[build\]/)]);
+  });
+
   it("lists every required command in help", async () => {
     const result = await invoke(["--help"]);
     expect(result.exitCode).toBe(0);

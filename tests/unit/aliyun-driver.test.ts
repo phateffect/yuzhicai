@@ -116,6 +116,19 @@ describe("Aliyun E2B", () => {
     expect(sandbox.updateNetwork).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps internet disabled when updating an unrestricted VPC profile", async () => {
+    const { sdk, sandbox, spec } = fixture();
+    const driver = new AliyunE2BDriver(spec, env, sdk, {
+      template: vpcTemplate(false), ensure: vi.fn(),
+    });
+    const credentials = { ...network, headers: { "git.example.com": { Authorization: "Basic fixture" } } };
+    const ref = await driver.restore({ ref: "snapshot-1" }, { network: credentials });
+    await driver.snapshot(ref, "local-id");
+    await driver.applyNetwork(ref, network);
+    expect(sandbox.updateNetwork).toHaveBeenNthCalledWith(1, { allowInternetAccess: false, rules: {} });
+    expect(sandbox.updateNetwork).toHaveBeenNthCalledWith(2, { allowInternetAccess: false, rules: {} }, {});
+  });
+
   it("applies the host rules of the runtime profile and redacts both phases when the update fails", async () => {
     const { sdk, sandbox, spec } = fixture();
     const driver = new AliyunE2BDriver(spec, env, sdk, {

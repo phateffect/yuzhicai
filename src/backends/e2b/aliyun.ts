@@ -20,10 +20,11 @@ interface AttachedSandbox {
 /** The provider network state of a sandbox: host selectors plus the credential rules. */
 function networkUpdate(
   network: NetworkOptions,
+  templateInternetAccess: boolean,
   rules: NonNullable<NetworkOptions["network"]>["rules"] = network.network?.rules ?? {},
 ): SandboxNetworkUpdate & { rules: NonNullable<SandboxNetworkUpdate["rules"]> } {
   return {
-    allowInternetAccess: network.allowInternetAccess ?? true,
+    allowInternetAccess: network.allowInternetAccess ?? templateInternetAccess,
     ...(network.network?.allowOut !== undefined ? { allowOut: network.network.allowOut } : {}),
     ...(network.network?.denyOut !== undefined ? { denyOut: network.network.denyOut } : {}),
     rules,
@@ -122,7 +123,7 @@ export class AliyunE2BDriver implements Backend {
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.sessionLabel ? { metadata: { yuzhicaiSession: options.sessionLabel } } : {}),
       });
-      const clearedNetwork = networkUpdate(network, {});
+      const clearedNetwork = networkUpdate(network, this.managed?.template.internetAccess ?? true, {});
       this.#sandboxes.set(sandbox.sandboxId, {
         sandbox,
         secretValues,
@@ -224,7 +225,7 @@ export class AliyunE2BDriver implements Backend {
    */
   async applyNetwork(ref: SandboxRef, network: ResolvedNetworkProfile, signal?: AbortSignal): Promise<void> {
     const attachment = this.#sandbox(ref);
-    const update = networkUpdate(this.#networkOptions({ network }));
+    const update = networkUpdate(this.#networkOptions({ network }), this.managed?.template.internetAccess ?? true);
     const credentials = Object.keys(update.rules).length > 0;
     const secretValues = networkSecretValues(network);
     const options = signal ? { signal } : {};

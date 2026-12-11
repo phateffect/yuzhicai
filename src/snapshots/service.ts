@@ -69,7 +69,9 @@ export class SnapshotService {
   }
 
   list(projectId: string): SnapshotDescriptor[] {
-    return listSnapshots(this.options.db, projectId).map((snapshot) => this.#descriptor(snapshot));
+    const backend = this.options.config.backend;
+    if (!backend) throw new Error("No [backend] is configured in config.toml");
+    return listSnapshots(this.options.db, projectId, backend.provider).map((snapshot) => this.#descriptor(snapshot));
   }
 
   pin(id: string): void {

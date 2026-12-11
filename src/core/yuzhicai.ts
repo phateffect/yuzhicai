@@ -90,8 +90,8 @@ export class Yuzhicai {
 
   constructor(private readonly options: YuzhicaiOptions) {
     // One registry keeps provider handles attached across calls, and reads the configuration that updates replace.
-    this.#backendFactory = options.backend
-      ?? new BackendRegistry(() => this.options.config, options.db, options.env).get;
+    const registry = new BackendRegistry(() => this.options.config, options.db, options.env);
+    this.#backendFactory = options.backend ?? ((id) => registry.get(id));
   }
 
   get config(): Config {

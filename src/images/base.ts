@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { defaultMiseTools, type AliyunBackendSpec } from "../config/schema.js";
 import { ProviderError, UnsupportedCapabilityError, YuzhicaiError } from "../core/errors.js";
 
@@ -106,52 +106,50 @@ export function imageBuildArguments(plan: ImageBuildPlan): string[] {
 /** The registry host of an image reference: a domain, `localhost` or a host with a numeric port. Names without one belong to Docker Hub. */
 export function imageRegistryHost(tag: string): string | undefined {
   const first = tag.split("/")[0] ?? "";
+  if (first === tag) return undefined;
   return first.includes(".") || first === "localhost" || /^[^:]+:[0-9]+$/.test(first) ? first : undefined;
 }
 
 const dockerHub = "https://index.docker.io/v1/";
 const hubKeys = [dockerHub, "registry-1.docker.io", "docker.io"];
 
-interface DockerConfig {
-  auths?: Record<string, { auth?: unknown }>;
-  credsStore?: string;
-  credHelpers?: Record<string, string>;
-}
+const queryLogin = promisify(execFile);
 
-/** Ask a `docker-credential-*` helper for a stored login. Its reply holds the secret, so it is parsed and dropped. */
-function credentialHelperLoggedIn(command: string, server: string, signal: AbortSignal | undefined): Promise<boolean> {
-  return new Promise((resolve) => {
-    const child = spawn(command, ["get"], { stdio: ["pipe", "pipe", "ignore"], timeout: 5000, ...(signal ? { signal } : {}) });
-    let reply = "";
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => { reply += chunk; });
-    child.stdin.on("error", () => undefined);
-    child.once("error", () => resolve(false));
-    child.stdin.end(`${server}\n`);
-    child.once("close", (code) => {
-      if (code !== 0) {
-        resolve(false);
-        return;
-      }
-      try {
-        resolve(Boolean((JSON.parse(reply) as { Username?: unknown }).Username));
-      } catch {
-        resolve(false);
-      }
-    });
-  });
-}
+// jq reads Docker's file and returns only the selected helper name and a login-presence flag.
+const dockerLoginQuery = `
+  . as $config |
+  {
+    helper: ([$keys[] | $config.credHelpers[.] | strings | select(length > 0)][0] // $config.credsStore),
+    stored: any($keys[]; $config.auths[.] | [.auth, .identitytoken] | any(.[] | strings; length > 0))
+  }
+`;
 
-async function dockerLoggedIn(registry: string, hub: boolean, signal: AbortSignal | undefined): Promise<boolean> {
+async function dockerLoggedIn(registry: string, signal: AbortSignal | undefined): Promise<boolean> {
   const directory = process.env.DOCKER_CONFIG || join(homedir(), ".docker");
-  const config = await readFile(join(directory, "config.json"), "utf8")
-    .then((text) => JSON.parse(text) as DockerConfig)
-    .catch(() => undefined);
-  if (!config) return false;
-  const keys = hub ? hubKeys : [registry];
-  if (keys.some((key) => typeof config.auths?.[key]?.auth === "string" && config.auths[key].auth)) return true;
-  const helper = keys.map((key) => config.credHelpers?.[key]).find(Boolean) ?? config.credsStore;
-  return helper ? credentialHelperLoggedIn(`docker-credential-${helper}`, hub ? dockerHub : registry, signal) : false;
+  const keys = hubKeys.includes(registry) ? hubKeys : [registry];
+  const options = { timeout: 5000, ...(signal ? { signal } : {}) };
+  let status: { helper: string | null; stored: boolean };
+  try {
+    const { stdout } = await queryLogin("jq", [
+      "-c", "--argjson", "keys", JSON.stringify(keys), dockerLoginQuery, join(directory, "config.json"),
+    ], options);
+    status = JSON.parse(stdout);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new UnsupportedCapabilityError("Docker registry login verification requires jq.", "Install jq or use Podman.");
+    }
+    return false;
+  }
+  if (!status.helper) return status.stored;
+  try {
+    const { stdout } = await queryLogin(`docker-credential-${status.helper}`, ["list"], options);
+    const users = JSON.parse(stdout) as Record<string, unknown>;
+    return keys.some((key) => typeof users[key] === "string" && users[key].length > 0);
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
 }
 
 function podmanLoggedIn(registry: string, signal: AbortSignal | undefined): Promise<boolean> {
@@ -172,7 +170,7 @@ function podmanLoggedIn(registry: string, signal: AbortSignal | undefined): Prom
  */
 export async function registryLogin(engine: ImageEngine, registry: string | undefined, signal?: AbortSignal): Promise<boolean> {
   if (engine === "podman") return podmanLoggedIn(registry ?? "docker.io", signal);
-  return dockerLoggedIn(registry ?? "docker.io", registry === undefined, signal);
+  return dockerLoggedIn(registry ?? "docker.io", signal);
 }
 
 export async function assertRegistryLogin(engine: ImageEngine, registry: string | undefined, signal?: AbortSignal): Promise<void> {

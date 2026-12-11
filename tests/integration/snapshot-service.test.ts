@@ -49,6 +49,13 @@ function snapshot(id: string, hour: number, overrides: Partial<SnapshotInput> = 
 }
 
 describe("SnapshotService.resolve", () => {
+  it("lists current Aliyun snapshots alongside records from older backends", () => {
+    insertSnapshot(db, snapshot("current", 2));
+    insertSnapshot(db, snapshot("old-gondolin", 1, { backendId: "gondolin" }));
+    insertSnapshot(db, snapshot("old-alias", 0, { backendId: "custom-aliyun" }));
+    expect(service.list("app").map(({ id }) => id)).toEqual(["current"]);
+  });
+
   it("resolves only a ready unexpired head without credentials", () => {
     insertSnapshot(db, snapshot("current", 3, { status: "pending" }));
     publishSnapshot(db, "current");

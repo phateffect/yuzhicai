@@ -217,9 +217,8 @@ function aliyunApi(build: AliyunTemplateSpec, env: SecretEnvironment): TemplateA
   };
 }
 
-function registryPassword(build: AliyunTemplateSpec, env: SecretEnvironment): string | undefined {
-  const reference = build.registryAuth?.password;
-  return reference?.startsWith("env:") ? env[reference.slice(4)] : undefined;
+function configuredValue(reference: string | undefined, env: SecretEnvironment): string | undefined {
+  return reference?.startsWith("env:") ? env[reference.slice(4)] : reference;
 }
 
 export class AliyunTemplateBuilder {
@@ -273,10 +272,10 @@ export class AliyunTemplateBuilder {
     } catch (error) {
       if (error instanceof YuzhicaiError || signal?.aborted) throw error;
       const secrets = [
-        this.env.ALIBABA_CLOUD_ACCESS_KEY_ID?.trim(),
-        this.env.ALIBABA_CLOUD_ACCESS_KEY_SECRET?.trim(),
+        configuredValue(build.accessKeyId, this.env)?.trim(),
+        configuredValue(build.accessKeySecret, this.env)?.trim(),
         this.env.ALIBABA_CLOUD_SECURITY_TOKEN?.trim(),
-        registryPassword(this.spec, this.env),
+        configuredValue(build.registryAuth?.password, this.env),
       ].filter((value): value is string => Boolean(value));
       throw new ProviderError(safeErrorMessage(error, secrets));
     } finally {
