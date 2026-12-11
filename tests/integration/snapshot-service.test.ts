@@ -1,8 +1,7 @@
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { GondolinDriver } from "../../src/backends/gondolin/driver.js";
 import { parseConfig, type Config } from "../../src/config/schema.js";
 import { createDatabase, type AppDatabase } from "../../src/db/database.js";
 import { acquireLease } from "../../src/db/leases.js";
@@ -18,15 +17,16 @@ let backend: FakeBackend;
 let service: SnapshotService;
 let config: Config;
 
+const noAuthorizations = { authorizations: [], envs: {} };
+
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "yzc-snapshots-"));
-  await mkdir(join(directory, "native"), { recursive: true });
   db = createDatabase(":memory:");
   backend = new FakeBackend();
   config = parseConfig({
-    defaults: { backend: "local", retention: 3 },
-    backends: { local: { driver: "gondolin", template: "coding-base" } },
-    projects: { app: { repository: "https://example.test/app.git", backends: ["local"] } },
+    defaults: { retention: 3 },
+    backend: { provider: "aliyun", region: "cn-beijing", teamId: "team-test", template: "coding-base" },
+    projects: { app: { repository: "https://example.test/app.git", enabled: true, trusted: false, snapshot: noAuthorizations, runtime: noAuthorizations } },
   });
   service = new SnapshotService({
     db, config, backend: () => backend,
@@ -41,10 +41,10 @@ afterEach(async () => {
 
 function snapshot(id: string, hour: number, overrides: Partial<SnapshotInput> = {}): SnapshotInput {
   return {
-    id, projectId: "app", backendId: "local", providerSnapshotRef: join(directory, "native", `${id}.qcow2`),
+    id, projectId: "app", backendId: "aliyun", providerSnapshotRef: join(directory, "native", `${id}.qcow2`),
     templateRef: "coding-base", gitCommit: `commit-${id}`,
     createdAt: new Date(Date.UTC(2026, 11, 4, hour)).toISOString(), expiresAt: null,
-    status: "ready", metadata: JSON.stringify({ source: snapshotSource(config.projects.app!, config.backends.local!) }), ...overrides,
+    status: "ready", metadata: JSON.stringify({ source: snapshotSource(config.projects.app!, config.backend!) }), ...overrides,
   };
 }
 
@@ -52,24 +52,24 @@ describe("SnapshotService.resolve", () => {
   it("resolves only a ready unexpired head without credentials", () => {
     insertSnapshot(db, snapshot("current", 3, { status: "pending" }));
     publishSnapshot(db, "current");
-    expect(service.resolve("app", "local")).toMatchObject({
-      id: "current", project: "app", backend: "local", driver: "gondolin", workspace: "/workspace/app",
+    expect(service.resolve("app")).toMatchObject({
+      id: "current", project: "app", backend: "aliyun", driver: "e2b", workspace: "/workspace/app",
     });
   });
 
   it("keeps legacy snapshots listed and pinnable but requires fresh prepare for reuse", () => {
     insertSnapshot(db, snapshot("legacy", 3, { status: "pending", metadata: "{}" }));
     publishSnapshot(db, "legacy");
-    expect(service.list("app", "local").map(({ id }) => id)).toEqual(["legacy"]);
+    expect(service.list("app").map(({ id }) => id)).toEqual(["legacy"]);
     service.pin("legacy");
-    expect(() => service.resolve("app", "local")).toThrow(/No ready snapshot/);
+    expect(() => service.resolve("app")).toThrow(/No ready snapshot/);
   });
 
   it("rejects an expired head with an actionable error", () => {
     insertSnapshot(db, snapshot("expired", 3, { status: "pending", expiresAt: "2026-12-04T23:00:00.000Z" }));
     publishSnapshot(db, "expired");
     try {
-      service.resolve("app", "local");
+      service.resolve("app");
       expect.unreachable("expired snapshot must not resolve");
     } catch (error) {
       expect(error).toMatchObject({ fix: expect.stringMatching(/prepare/i) });
@@ -89,7 +89,7 @@ describe("SnapshotService.gc", () => {
       createdAt: "2026-12-04T00:00:00.000Z", expiresAt: "2099-01-01T00:00:00.000Z",
     });
     for (const snapshotId of ["s3", "s4"]) registerManagedSandbox(db, {
-      id: `managed-${snapshotId}`, backendId: "local", providerSandboxRef: `vm-delivered-${snapshotId}`, jobId: null,
+      id: `managed-${snapshotId}`, backendId: "aliyun", providerSandboxRef: `vm-delivered-${snapshotId}`, jobId: null,
       status: "delivered", createdAt: "2026-12-04T00:00:00.000Z", expiresAt: null,
       metadata: JSON.stringify({ snapshotId }),
     });
@@ -154,24 +154,15 @@ describe("SnapshotService.gc", () => {
     expect(getSnapshot(db, "old")).toBeDefined();
   });
 
-  it("cleans old pending rows and untracked native files conservatively", async () => {
+  it("deletes an old pending row through its provider when no job protects it", async () => {
     insertSnapshot(db, snapshot("pending", 0, { status: "pending" }));
-    const orphan = join(directory, "native", "orphan.qcow2");
-    await writeFile(orphan, "orphan");
-    await utimes(orphan, new Date("2026-12-04T00:00:00.000Z"), new Date("2026-12-04T00:00:00.000Z"));
-    const recent = join(directory, "native", "recent.qcow2");
-    await writeFile(recent, "recent");
-    await utimes(recent, new Date("2026-12-05T00:00:00.000Z"), new Date("2026-12-05T00:00:00.000Z"));
-
-    const spec = config.backends.local;
-    if (spec?.driver !== "gondolin") throw new Error("Expected Gondolin");
-    const driver = new GondolinDriver(spec, join(directory, "native"));
-    const realService = new SnapshotService({
-      db, config, backend: () => driver, now: () => new Date("2026-12-05T00:00:00.000Z"), graceMs: 60_000,
-    });
-    const result = await realService.gc({ dryRun: true });
-    expect(result.candidates).toEqual(expect.arrayContaining(["pending", `file:${orphan}`]));
-    expect(result.candidates).not.toContain(`file:${recent}`);
+    const dryRun = await service.gc({ dryRun: true });
+    expect(dryRun.candidates).toContain("pending");
+    expect(backend.deletedSnapshots).toEqual([]);
+    const result = await service.gc();
+    expect(result.deleted).toEqual(["pending"]);
+    expect(backend.deletedSnapshots).toEqual([join(directory, "native", "pending.qcow2")]);
+    expect(getSnapshot(db, "pending")).toBeUndefined();
   });
 
   it("pin and unpin are idempotent lifecycle operations", () => {

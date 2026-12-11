@@ -1,7 +1,7 @@
 ARG BASE_IMAGE=fc-e2b-registry.cn-beijing.cr.aliyuncs.com/runtime/base:v0.0.52
 FROM ${BASE_IMAGE}
 
-ARG MISE_DEFAULT_TOOLS="fd@latest rg@latest pi@latest"
+ARG MISE_DEFAULT_TOOLS="fd@latest rg@latest"
 ARG BUILD_HTTP_PROXY
 ARG BUILD_HTTPS_PROXY
 ARG BUILD_NO_PROXY

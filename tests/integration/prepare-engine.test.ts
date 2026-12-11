@@ -17,22 +17,24 @@ let config: Config;
 let backend: FakeBackend;
 let engine: PrepareEngine;
 
+const noAuthorizations = { authorizations: [], envs: {} };
+
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "yzc-prepare-"));
   db = createDatabase(":memory:");
   backend = new FakeBackend();
   config = parseConfig({
-    defaults: { backend: "local", network: "company" },
-    backends: { local: { driver: "gondolin", template: "coding-base" } },
-    "network-profiles": {
-      company: { headers: { "git.example.test": { Authorization: "env:GIT_TOKEN" } } },
-    },
+    defaults: { network: "company" },
+    backend: { provider: "aliyun", region: "cn-beijing", teamId: "team-test", template: "coding-base" },
+    "network-profiles": { company: {} },
+    authorizations: { git: { host: "git.example.test", type: "gitlab", args: { token: "env:GIT_TOKEN" } } },
     projects: {
       app: {
         repository: "https://git.example.test/team/app.git",
         branch: "main",
-        backends: ["local"],
         trusted: true,
+        snapshot: { authorizations: ["git"], envs: {} },
+        runtime: noAuthorizations,
       },
     },
   });
@@ -52,12 +54,12 @@ afterEach(async () => {
 
 describe("PrepareEngine", () => {
   it("publishes only after the complete initial prepare succeeds", async () => {
-    const descriptor = await engine.prepare("app", "local");
+    const descriptor = await engine.prepare("app");
     expect(descriptor).toMatchObject({
-      project: "app", backend: "local", driver: "gondolin", commit: "a82f9c1",
+      project: "app", backend: "aliyun", driver: "e2b", commit: "a82f9c1",
       workspace: "/workspace/app", snapshotRef: `fake-snapshot:${descriptor.id}`,
     });
-    expect(getSnapshotHead(db, "app", "local")?.snapshotId).toBe(descriptor.id);
+    expect(getSnapshotHead(db, "app", "aliyun")?.snapshotId).toBe(descriptor.id);
     expect(backend.operations[0]).toBe("create");
     expect(backend.snapshotNames).toEqual([`app-${descriptor.id}`]);
     expect(backend.operations.at(-1)).toBe("destroy:vm-1");
@@ -73,9 +75,9 @@ describe("PrepareEngine", () => {
   });
 
   it("restores latest for incremental and creates from template for clean", async () => {
-    await engine.prepare("app", "local");
-    await engine.prepare("app", "local");
-    await engine.prepare("app", "local", { clean: true });
+    await engine.prepare("app");
+    await engine.prepare("app");
+    await engine.prepare("app", { clean: true });
     const kinds = backend.operations.map((operation) => operation.split(":")[0]);
     expect(kinds).toEqual([
       "create", "snapshot", "destroy",
@@ -86,7 +88,7 @@ describe("PrepareEngine", () => {
 
   it("configures default hosts before Git on clean and incremental prepares", async () => {
     config.defaults.hosts = { "192.168.1.11": ["bju", "bju-ext-001"] };
-    await engine.prepare("app", "local");
+    await engine.prepare("app");
 
     const cleanHostsIndex = backend.commands.findIndex(({ label }) => label === "configure default hosts");
     const cleanCloneIndex = backend.commands.findIndex(({ argv }) => argv[0] === "git" && argv[1] === "clone");
@@ -105,7 +107,7 @@ describe("PrepareEngine", () => {
       "192.168.1.11": ["replacement"],
       "2001:db8::11": ["v6", "v6-ext"],
     };
-    await engine.prepare("app", "local");
+    await engine.prepare("app");
 
     const incrementalHostsIndex = backend.commands.findIndex(({ label }) => label === "configure default hosts");
     const fetchIndex = backend.commands.findIndex(({ argv }) => argv[0] === "git" && argv[1] === "fetch");
@@ -124,24 +126,27 @@ describe("PrepareEngine", () => {
       PROJECT_PRECEDENCE: "common",
       NO_PROXY: "default.example.test",
     };
-    config.authorization.first = {
-      host: "first.example.test", type: "header", args: ["X-Key", "env:GIT_TOKEN"],
+    config.authorizations.first = {
+      host: "first.example.test", type: "header", args: { header: "X-Key", value: "env:GIT_TOKEN" }, availableInRuntime: false,
       env: { FIRST_ONLY: "first", AUTH_PRECEDENCE: "first", AUTH_ORDER: "first", PROJECT_PRECEDENCE: "first" },
     };
-    config.authorization.second = {
-      host: "second.example.test", type: "header", args: ["X-Key", "env:GIT_TOKEN"],
+    config.authorizations.second = {
+      host: "second.example.test", type: "header", args: { header: "X-Key", value: "env:GIT_TOKEN" }, availableInRuntime: false,
       env: { SECOND_ONLY: "second", AUTH_ORDER: "second" },
     };
-    config.authorization.unused = {
-      host: "unused.example.test", type: "header", args: ["X-Key", "env:GIT_TOKEN"], env: { UNSELECTED: "unused" },
+    config.authorizations.unused = {
+      host: "unused.example.test", type: "header", args: { header: "X-Key", value: "env:GIT_TOKEN" }, availableInRuntime: true,
+      env: { UNSELECTED: "unused" },
     };
-    config.projects.app!.authorizations = ["first", "second"];
-    config.projects.app!.env = {
+    config.projects.app!.snapshot.authorizations = ["first", "second"];
+    config.projects.app!.snapshot.envs = {
       PROJECT_PRECEDENCE: "project",
       no_proxy: "other.example.test,localhost",
       ORG_GRADLE_PROJECT_nexusUsername: "fakeUser",
     };
-    config["network-profiles"].company!.headers["empty.example.test"] = {};
+    // Runtime-phase selections never reach a prepare.
+    config.projects.app!.runtime.authorizations = ["unused"];
+    config.projects.app!.runtime.envs = { RUNTIME_ONLY: "runtime", PROJECT_PRECEDENCE: "runtime" };
     const created = vi.spyOn(backend, "create");
     const restored = vi.spyOn(backend, "restore");
     const expected = {
@@ -153,12 +158,12 @@ describe("PrepareEngine", () => {
       AUTH_ORDER: "second",
       PROJECT_PRECEDENCE: "project",
       ORG_GRADLE_PROJECT_nexusUsername: "fakeUser",
-      NO_PROXY: "localhost,127.0.0.1,default.example.test,other.example.test,git.example.test,first.example.test,second.example.test",
-      no_proxy: "localhost,127.0.0.1,default.example.test,other.example.test,git.example.test,first.example.test,second.example.test",
+      NO_PROXY: "localhost,127.0.0.1,default.example.test,other.example.test,first.example.test,second.example.test",
+      no_proxy: "localhost,127.0.0.1,default.example.test,other.example.test,first.example.test,second.example.test",
     };
 
-    await engine.prepare("app", "local");
-    await engine.prepare("app", "local");
+    await engine.prepare("app");
+    await engine.prepare("app");
 
     expect(created).toHaveBeenCalledWith("coding-base", expect.objectContaining({ env: expected }));
     expect(restored).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ env: expected }));
@@ -177,38 +182,42 @@ describe("PrepareEngine", () => {
       expect(command.argv.at(-1)).not.toContain("UNSELECTED");
     }
     expect(config.defaults.env.NO_PROXY).toBe("default.example.test");
-    expect(config.projects.app!.env!.no_proxy).toBe("other.example.test,localhost");
+    expect(config.projects.app!.snapshot.envs.no_proxy).toBe("other.example.test,localhost");
+    // Only the snapshot phase's authorizations become egress headers, with values resolved on the host.
+    expect(created.mock.calls[0]?.[1].network.headers).toEqual({
+      "first.example.test": { "X-Key": "real-canary" },
+      "second.example.test": { "X-Key": "real-canary" },
+    });
   });
 
-  it("persists the actual provider reference for subsequent restores", async () => {
-    backend.pendingSnapshotRef = (id) => `reserved:${id}`;
+  it("persists the reference and expiry the provider returns for subsequent restores", async () => {
     backend.snapshot = async () => ({ ref: "provider:checkpoint", expiresAt: "2099-01-01T00:00:00.000Z" });
-    const snapshot = await engine.prepare("app", "local");
+    const snapshot = await engine.prepare("app");
     expect(getSnapshot(db, snapshot.id)).toMatchObject({
       providerSnapshotRef: "provider:checkpoint", expiresAt: "2099-01-01T00:00:00.000Z",
     });
 
     backend.snapshot = async () => ({ ref: "provider:next-checkpoint" });
-    await engine.prepare("app", "local");
+    await engine.prepare("app");
     expect(backend.operations).toContain("restore:provider:checkpoint");
   });
 
   it("blocks publication when the prepare lease is taken over during snapshot creation", async () => {
-    const oldHead = await engine.prepare("app", "local");
+    const oldHead = await engine.prepare("app");
     backend.snapshot = async () => {
       const lease = listLeases(db).find(({ resourceType }) => resourceType === "prepare")!;
       releaseLease(db, lease);
       expect(acquireLease(db, { ...lease, owner: "replacement" })).toBe(true);
       return { ref: "provider:late-checkpoint" };
     };
-    await expect(engine.prepare("app", "local")).rejects.toThrow(/lease/i);
-    expect(getSnapshotHead(db, "app", "local")?.snapshotId).toBe(oldHead.id);
+    await expect(engine.prepare("app")).rejects.toThrow(/lease/i);
+    expect(getSnapshotHead(db, "app", "aliyun")?.snapshotId).toBe(oldHead.id);
     expect(backend.deletedSnapshots).toContain("provider:late-checkpoint");
   });
 
   it("preserves the old head, cleans up and redacts logs on failure", async () => {
     insertSnapshot(db, {
-      id: "previous", projectId: "app", backendId: "local", providerSnapshotRef: "/fake/previous.qcow2",
+      id: "previous", projectId: "app", backendId: "aliyun", providerSnapshotRef: "/fake/previous.qcow2",
       templateRef: "coding-base", gitCommit: "old-commit", createdAt: "2020-01-01T00:00:00.000Z",
       expiresAt: null, status: "pending", metadata: "{}",
     });
@@ -220,8 +229,8 @@ describe("PrepareEngine", () => {
       return { exitCode: 0, stdout: command.argv.includes("rev-parse") ? "new-commit\n" : "", stderr: "" };
     };
 
-    await expect(engine.prepare("app", "local")).rejects.toThrow(/prepare failed/);
-    expect(getSnapshotHead(db, "app", "local")?.snapshotId).toBe("previous");
+    await expect(engine.prepare("app")).rejects.toThrow(/prepare failed/);
+    expect(getSnapshotHead(db, "app", "aliyun")?.snapshotId).toBe("previous");
     expect(backend.destroyed).toHaveLength(1);
     const job = listJobs(db)[0]!;
     expect(job.status).toBe("failed");
@@ -241,13 +250,13 @@ describe("PrepareEngine", () => {
       }
       return { exitCode: 0, stdout: command.argv.includes("rev-parse") ? "a82f9c1\n" : "", stderr: "" };
     };
-    const first = engine.prepare("app", "local");
+    const first = engine.prepare("app");
     while (!release) await new Promise((resolve) => setImmediate(resolve));
     const other = new PrepareEngine({
       db, config, backend: () => backend,
       jobsDir: join(directory, "other-jobs"), env: { GIT_TOKEN: "real-canary" },
     });
-    await expect(other.prepare("app", "local")).rejects.toThrow(/already in progress/i);
+    await expect(other.prepare("app")).rejects.toThrow(/already in progress/i);
     release?.();
     await expect(first).resolves.toMatchObject({ project: "app" });
   });

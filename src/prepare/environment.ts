@@ -1,17 +1,21 @@
 import type { Command } from "../backends/types.js";
-import type { Config, ProjectSpec } from "../config/schema.js";
+import type { Config, Phase, ProjectSpec } from "../config/schema.js";
 import type { ResolvedNetworkProfile } from "../network/profiles.js";
 
-export function projectEnvironment(config: Config, projectId: string, network: ResolvedNetworkProfile): Record<string, string> {
+/** The non-secret variables of a project phase: common values, then each selected authorization's, then the phase's own. */
+export function phaseEnvironment(
+  config: Config, projectId: string, phase: Phase, network: ResolvedNetworkProfile,
+): Record<string, string> {
   const project = config.projects[projectId];
   if (!project) throw new Error(`Unknown project: ${projectId}`);
-  const authorizationEnvironments = (project.authorizations ?? []).map((id) => {
-    const authorization = config.authorization[id];
-    if (!authorization) throw new Error(`Project ${projectId} references unknown authorization: ${id}`);
+  const selection = project[phase];
+  const authorizationEnvironments = selection.authorizations.map((name) => {
+    const authorization = config.authorizations[name];
+    if (!authorization) throw new Error(`Project ${projectId} references unknown authorization in its ${phase} phase: ${name}`);
     return authorization.env ?? {};
   });
   const env: Record<string, string> = Object.assign(
-    {}, config.defaults.env, ...authorizationEnvironments, project.env,
+    {}, config.defaults.env, ...authorizationEnvironments, selection.envs,
   );
   const hosts = Object.entries(network.headers).filter(([, headers]) => Object.keys(headers).length > 0).map(([host]) => host);
   const bypass = [...new Set([

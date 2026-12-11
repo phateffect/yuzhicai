@@ -7,3 +7,7 @@ Derive the local alias from CPU and memory. Name each provider template `yuzhi-<
 Managed VPC templates can use an empty network profile and rely on VPC routing and security groups. Users can supply optional exact-host rules for create and restore. Build steps use operating-system and external apt repositories and do not receive project credentials.
 
 A prebuilt image retains only the default-user step. Private OCI authentication uses a literal non-secret username and an environment secret reference for the password. Registry credentials are resolved before API access and added only to the create request; they are excluded from fingerprints and tags. VPC-only registries reuse the template network, selecting the first sorted vSwitch. Existing custom images still receive installation steps unless prebuilt mode is explicit.
+
+Amended by ADR 0010: the build declaration is `[backend.template]` with `specs` and flat `vpcId`, `vSwitchIds` and `securityGroupId`. A custom image is always prebuilt and comes from `[backend.image].tag` unless `template.image` overrides it. Template management reads the RAM credentials referenced by `aliyunAccessKeyId` and `aliyunAccessKeySecret`.
+
+Amended by ADR 0013: `[backend.imageRegistry].auth` is used only by the provider's template builder. The local engine builds and pushes with the user's own login.

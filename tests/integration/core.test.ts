@@ -1,17 +1,46 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../../src/config/store.js";
-import { parseConfig, type Config } from "../../src/config/schema.js";
+import { parseConfig, type Authorization, type Config, type ProjectSpec } from "../../src/config/schema.js";
 import { createDatabase, type AppDatabase } from "../../src/db/database.js";
-import { createJob, getJob } from "../../src/db/jobs.js";
+import { createJob, getJob, listJobs } from "../../src/db/jobs.js";
 import { insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
 import { registerManagedSandbox } from "../../src/db/sandboxes.js";
-import { Yuzhicai } from "../../src/core/yuzhicai.js";
+import { Yuzhicai, type YuzhicaiOptions } from "../../src/core/yuzhicai.js";
 import { UnsupportedCapabilityError } from "../../src/core/errors.js";
 import { snapshotSource } from "../../src/snapshots/source.js";
 import { FakeBackend } from "../helpers/fake-backend.js";
+
+const noAuthorizations = { authorizations: [], envs: {} };
+const loopback = "localhost,127.0.0.1";
+
+function project(overrides: Partial<ProjectSpec> = {}): ProjectSpec {
+  return { repository: "https://example.test/app.git", enabled: true, trusted: false, snapshot: noAuthorizations, runtime: noAuthorizations, ...overrides };
+}
+
+function privateProject(overrides: Partial<ProjectSpec> = {}): ProjectSpec {
+  return project({
+    repository: "https://git.example.test/team/app.git",
+    workspace: "/workspace/app",
+    trusted: true,
+    snapshot: { authorizations: ["gitlab", "nexus"], envs: { SNAPSHOT_ONLY: "prepare" } },
+    runtime: { authorizations: ["nexus"], envs: { RUNTIME_ONLY: "run" } },
+    ...overrides,
+  });
+}
+
+const privateAuthorizations = {
+  gitlab: {
+    host: "git.example.test", type: "gitlab", args: { token: "env:GIT_TOKEN" }, availableInRuntime: false,
+    env: { GITLAB_PHASE: "snapshot" },
+  },
+  nexus: {
+    host: "nexus.example.test", type: "basic_auth", args: { userName: "reader", password: "env:NEXUS_PASSWORD" },
+    availableInRuntime: true, env: { NEXUS_PHASE: "both" },
+  },
+} as const satisfies Record<string, Authorization>;
 
 let directory: string;
 let db: AppDatabase;
@@ -20,26 +49,27 @@ let store: ConfigStore;
 let backend: FakeBackend;
 let core: Yuzhicai;
 
+function newCore(env: Record<string, string> = {}, options: Pick<YuzhicaiOptions, "imageBuilder"> = {}) {
+  return new Yuzhicai({ db, config, store, backend: () => backend, jobsDir: join(directory, "jobs"), env, ...options });
+}
+
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "yzc-core-"));
   db = createDatabase(":memory:");
   backend = new FakeBackend();
   config = parseConfig({
-    defaults: { backend: "local", network: "public", concurrency: 4 },
-    backends: { local: { driver: "gondolin", template: "coding-base", concurrency: 1 } },
+    defaults: { network: "public", concurrency: 4 },
+    backend: { provider: "aliyun", region: "cn-beijing", teamId: "team-test", template: "coding-base", concurrency: 1 },
     "network-profiles": { public: {} },
     projects: {
-      app: { repository: "https://example.test/app.git", backends: ["local"] },
-      second: { repository: "https://example.test/second.git", backends: ["local"] },
-      disabled: { repository: "https://example.test/disabled.git", backends: ["local"], enabled: false },
+      app: project(),
+      second: project({ repository: "https://example.test/second.git" }),
+      disabled: project({ repository: "https://example.test/disabled.git", enabled: false }),
     },
   });
   store = new ConfigStore(join(directory, "config.toml"));
   await store.update((draft) => { Object.assign(draft, config); });
-  core = new Yuzhicai({
-    db, config, store, backend: () => backend,
-    snapshotsDir: join(directory, "snapshots"), jobsDir: join(directory, "jobs"), env: {},
-  });
+  core = newCore();
 });
 
 afterEach(async () => {
@@ -49,28 +79,118 @@ afterEach(async () => {
 
 function seedSnapshot(id = "snapshot-1"): void {
   insertSnapshot(db, {
-    id, projectId: "app", backendId: "local", providerSnapshotRef: `/fake/${id}.qcow2`,
+    id, projectId: "app", backendId: "aliyun", providerSnapshotRef: `opaque:${id}`,
     templateRef: "coding-base", gitCommit: "base-commit", createdAt: "2026-12-04T00:00:00.000Z",
-    expiresAt: null, status: "pending", metadata: JSON.stringify({ source: snapshotSource(config.projects.app!, config.backends.local!) }),
+    expiresAt: null, status: "pending", metadata: JSON.stringify({ source: snapshotSource(config.projects.app!, config.backend!) }),
   });
   publishSnapshot(db, id);
 }
 
 describe("Yuzhicai project API", () => {
   it("registers and removes projects through the TOML Config Store", async () => {
-    await core.register("added", { repository: "https://example.test/added.git", backends: ["local"], enabled: true, trusted: false });
+    await core.register("added", project({ repository: "https://example.test/added.git" }));
     expect((await store.load()).projects.added?.repository).toBe("https://example.test/added.git");
     await core.removeProject("added");
     expect((await store.load()).projects.added).toBeUndefined();
   });
 
-  it("rejects disabled projects", async () => {
+  it("rejects disabled and unknown projects before touching the backend", async () => {
     await expect(core.prepare("disabled")).rejects.toThrow(/disabled/i);
+    await expect(core.prepare("missing")).rejects.toThrow(/Unknown project: missing/);
+    expect(() => core.resolve("missing")).toThrow(/Unknown project/);
+    expect(backend.operations).toEqual([]);
+  });
+
+  it("requires a configured backend", async () => {
+    config.backend = undefined;
+    await expect(core.prepare("app")).rejects.toThrow(/No \[backend\] is configured/);
+    await expect(core.build()).rejects.toThrow(/No \[backend\] is configured/);
+    expect(backend.operations).toEqual([]);
+  });
+});
+
+describe("Yuzhicai.build", () => {
+  const managed = (image: boolean) => parseConfig({
+    backend: {
+      provider: "aliyun", region: "cn-beijing", teamId: "team", template: { specs: ["1c1g", "1c2g"] },
+      ...(image ? {
+        image: { tag: "registry.example.test/team/yuzhicai:1", extraMiseTools: ["pi@latest"] },
+        imageRegistry: { auth: { username: "reader", password: "env:REGISTRY_PASSWORD" } },
+      } : {}),
+    },
+  }).backend!;
+
+  it("builds and pushes the declared image before every declared template spec", async () => {
+    config.backend = managed(true);
+    const events: string[] = [];
+    const buildTemplate = vi.fn(async (_signal: AbortSignal | undefined, size?: string) => {
+      events.push(`template:${size}`);
+      return { alias: size!, templateId: `tmpl-${size}` };
+    });
+    Object.assign(backend, { buildTemplate });
+    core = newCore({ REGISTRY_PASSWORD: "registry-secret" }, {
+      imageBuilder: async (plan, options) => {
+        events.push(`image:${plan.tag}`);
+        // The local engine uses the user's own login; the registry password only goes to the template builder.
+        expect(plan.miseTools).toEqual(["fd@latest", "rg@latest", "pi@latest"]);
+        expect(options).toMatchObject({ push: true });
+        expect(JSON.stringify(options)).not.toContain("registry-secret");
+        return { image: plan.tag, engine: "docker", platform: "linux/amd64", pushed: true };
+      },
+    });
+    await expect(core.build()).resolves.toEqual({
+      image: { image: "registry.example.test/team/yuzhicai:1", engine: "docker", platform: "linux/amd64", pushed: true },
+      templates: [{ alias: "1c1g", templateId: "tmpl-1c1g" }, { alias: "1c2g", templateId: "tmpl-1c2g" }],
+    });
+    expect(events).toEqual(["image:registry.example.test/team/yuzhicai:1", "template:1c1g", "template:1c2g"]);
+  });
+
+  it("selects one target and resolves the builder's registry credential before any work", async () => {
+    config.backend = managed(true);
+    const buildTemplate = vi.fn(async (_signal: AbortSignal | undefined, size?: string) => ({ alias: size!, templateId: `tmpl-${size}` }));
+    Object.assign(backend, { buildTemplate });
+    const imageBuilder = vi.fn(async (plan: { tag: string }, options: { push: boolean }) => ({
+      image: plan.tag, engine: "podman" as const, platform: "linux/amd64" as const, pushed: options.push,
+    }));
+
+    core = newCore({}, { imageBuilder });
+    await expect(core.build({ template: true })).rejects.toThrow(/REGISTRY_PASSWORD/);
+    await expect(core.build()).rejects.toThrow(/REGISTRY_PASSWORD/);
+    expect(imageBuilder).not.toHaveBeenCalled();
+    expect(buildTemplate).not.toHaveBeenCalled();
+
+    core = newCore({ REGISTRY_PASSWORD: "secret" }, { imageBuilder });
+    await expect(core.build({ template: true })).resolves.toEqual({
+      templates: [{ alias: "1c1g", templateId: "tmpl-1c1g" }, { alias: "1c2g", templateId: "tmpl-1c2g" }],
+    });
+    expect(imageBuilder).not.toHaveBeenCalled();
+    await expect(core.build({ image: true })).resolves.toMatchObject({ image: { pushed: true } });
+    expect(imageBuilder.mock.calls[0]?.[1].push).toBe(true);
+    await expect(core.build({ image: true, push: false })).resolves.toMatchObject({ image: { pushed: false } });
+    expect(imageBuilder.mock.calls[1]?.[1].push).toBe(false);
+  });
+
+  it("refuses to build templates from an image the provider cannot pull", async () => {
+    config.backend = parseConfig({
+      backend: { provider: "aliyun", region: "cn-beijing", teamId: "team", template: { specs: ["1c1g"] }, image: { tag: "registry.example.test/team/yuzhicai:1", push: false } },
+    }).backend;
+    const imageBuilder = vi.fn(async (plan: { tag: string }, options: { push: boolean }) => ({ image: plan.tag, engine: "docker" as const, platform: "linux/amd64" as const, pushed: options.push }));
+    core = newCore({}, { imageBuilder });
+    await expect(core.build()).rejects.toThrow(/image\.push is disabled/);
+    await expect(core.build({ push: false })).rejects.toThrow(/image\.push is disabled/);
+    expect(imageBuilder).not.toHaveBeenCalled();
+    await expect(core.build({ image: true })).resolves.toMatchObject({ image: { pushed: false } });
+  });
+
+  it("rejects a build with nothing declared", async () => {
+    await expect(core.build()).rejects.toThrow(/Nothing to build/);
+    await expect(core.build({ image: true })).rejects.toThrow(/Declare \[backend\.image\]/);
+    await expect(core.build({ template: true })).rejects.toThrow(/Declare \[backend\.template\]/);
   });
 });
 
 describe("Yuzhicai concurrency", () => {
-  it("allows only one prepare per project/backend across competing callers", async () => {
+  it("allows only one prepare per project across competing callers", async () => {
     let release: (() => void) | undefined;
     let blocked = true;
     backend.execHandler = async (command) => {
@@ -80,10 +200,7 @@ describe("Yuzhicai concurrency", () => {
       }
       return { exitCode: 0, stdout: command.argv.includes("rev-parse") ? "commit\n" : "", stderr: "" };
     };
-    const other = new Yuzhicai({
-      db, config, store, backend: () => backend,
-      snapshotsDir: join(directory, "other-snapshots"), jobsDir: join(directory, "other-jobs"), env: {},
-    });
+    const other = newCore();
     const first = core.prepare("app");
     const second = other.prepare("app");
     const settled = Promise.allSettled([first, second]);
@@ -93,6 +210,7 @@ describe("Yuzhicai concurrency", () => {
     expect(results.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
     expect(results.filter(({ status }) => status === "rejected")).toHaveLength(1);
     expect(backend.operations.filter((operation) => operation === "create")).toHaveLength(1);
+    expect((await core.resolve("app")).backend).toBe("aliyun");
   });
 
   it("enforces the configured backend concurrency across projects", async () => {
@@ -111,11 +229,11 @@ describe("Yuzhicai concurrency", () => {
 });
 
 describe("Yuzhicai environment consumption", () => {
-  it("rejects credentialed overrides before preparing a missing snapshot", async () => {
-    config["network-profiles"].private = {
-      denied: [], paths: {}, headers: { "example.test": { Authorization: "env:GIT_TOKEN" } },
-    };
-    await expect(core.launch({ project: "app", network: "private" })).rejects.toThrow(/explicitly trusted/i);
+  it("rejects untrusted runtime authorizations before preparing a missing snapshot", async () => {
+    config.authorizations.gitlab = { host: "example.test", type: "gitlab", args: { token: "env:GIT_TOKEN" }, availableInRuntime: true };
+    config.projects.app!.runtime.authorizations = ["gitlab"];
+    await expect(core.run({ project: "app", command: ["true"] })).rejects.toThrow(/explicitly trusted.*runtime/i);
+    await expect(core.detach({ project: "app" })).rejects.toThrow(/explicitly trusted/i);
     expect(backend.operations).toEqual([]);
   });
 
@@ -124,52 +242,30 @@ describe("Yuzhicai environment consumption", () => {
     ["workspace", "/workspace/replacement"],
   ] as const)("rejects reuse after %s changes", async (field, value) => {
     const first = await core.prepare("app");
-    config.projects.app![field] = value;
-    await expect(core.launch({ project: "app", ifMissing: "fail" })).rejects.toThrow(/snapshot/i);
+    (config.projects.app! as unknown as Record<string, unknown>)[field] = value;
+    await expect(core.run({ project: "app", command: ["true"], ifMissing: "fail" })).rejects.toThrow(/snapshot/i);
     const replacement = await core.prepare("app");
     expect(replacement.id).not.toBe(first.id);
+    expect(replacement).toMatchObject({ backend: "aliyun", driver: "e2b" });
     expect(backend.operations.filter((operation) => operation === "create")).toHaveLength(2);
     expect(backend.operations.some((operation) => operation.startsWith("restore:"))).toBe(false);
     expect(backend.commands.findLast(({ argv }) => argv[1] === "clone")?.argv).toContain(value);
   });
 
-  it("rejects snapshot reuse after the managed base image changes", async () => {
-    const managed = (image: string) => parseConfig({ backends: { cloud: {
-      driver: "e2b", provider: "aliyun", build: {
-        region: "cn-beijing", teamId: "team", cpu: 1, memoryGiB: 1, image, prebuilt: true,
-      },
-    } } }).backends.cloud!;
-    config.backends.cloud = managed("registry.example.test/team/yuzhicai:1");
-    config.defaults.backend = "cloud";
-    config.projects.app!.backends = ["cloud"];
+  it("rejects snapshot reuse after the managed image changes", async () => {
+    const managed = (image: string) => parseConfig({ backend: {
+      provider: "aliyun", region: "cn-beijing", teamId: "team", template: { specs: ["1c1g"], image },
+    } }).backend!;
+    config.backend = managed("registry.example.test/team/yuzhicai:1");
 
     const first = await core.prepare("app");
-    config.backends.cloud = managed("registry.example.test/team/yuzhicai:2");
+    config.backend = managed("registry.example.test/team/yuzhicai:2");
     const replacement = await core.prepare("app");
 
     expect(replacement.id).not.toBe(first.id);
     expect(backend.operations.map((operation) => operation.split(":")[0])).toEqual([
       "create", "snapshot", "destroy", "create", "snapshot", "destroy",
     ]);
-  });
-
-  it("launches an initialized native handle and transfers disposal ownership", async () => {
-    seedSnapshot();
-    const environment = await core.launch({ project: "app", ref: "feature/demo" });
-    expect(environment.descriptor).toMatchObject({
-      project: "app", backend: "local", sandboxId: "vm-1", snapshotRef: "/fake/snapshot-1.qcow2",
-      commit: "a82f9c1",
-    });
-    expect(environment.native).toEqual({ id: "vm-1" });
-    expect(backend.commands.map(({ argv }) => argv)).toEqual(expect.arrayContaining([
-      ["git", "checkout", "--detach", "feature/demo"],
-      ["mise", "install"],
-      ["mise", "run", "prepare"],
-    ]));
-    expect(backend.destroyed).toEqual([]);
-    await environment.dispose();
-    await environment.dispose();
-    expect(backend.destroyed).toEqual(["vm-1"]);
   });
 
   it("runs a foreground command, propagates its exit code and destroys the sandbox", async () => {
@@ -181,7 +277,7 @@ describe("Yuzhicai environment consumption", () => {
     });
     const result = await core.run({ project: "app", command: ["exit", "23"] });
     expect(result.exitCode).toBe(23);
-    expect(result.descriptor.sandboxId).toBe("vm-1");
+    expect(result.descriptor).toMatchObject({ sandboxId: "vm-1", backend: "aliyun", commit: "a82f9c1" });
     expect(backend.commands.at(-1)).toMatchObject({ argv: ["mise", "exec", "--", "exit", "23"], cwd: "/workspace/app" });
     expect(backend.destroyed).toEqual(["vm-1"]);
   });
@@ -190,65 +286,146 @@ describe("Yuzhicai environment consumption", () => {
     const result = await core.run({ project: "app", command: ["true"] });
     expect(result.descriptor.snapshotRef).toMatch(/^fake-snapshot:/);
     expect(backend.operations.map((operation) => operation.split(":")[0])).toEqual([
-      "create", "snapshot", "destroy", "restore", "destroy",
+      "create", "snapshot", "destroy", "restore", "apply-network", "destroy",
     ]);
   });
 
-  it("injects common and selected authorization env into run, launch and detach", async () => {
-    config.defaults.env = { HTTPS_PROXY: "http://proxy.example.test:1080", COMMON_ONLY: "common", SHARED: "common" };
-    config.authorization.selected = {
-      host: "nexus.example.test", type: "header", args: ["X-Key", "env:AUTH_TOKEN"],
-      env: { AUTH_ONLY: "selected", SHARED: "authorization" },
-    };
-    config.authorization.unused = {
-      host: "unused.example.test", type: "header", args: ["X-Key", "env:AUTH_TOKEN"], env: { UNSELECTED: "unused" },
-    };
-    config.projects.app!.authorizations = ["selected"];
-    config.projects.app!.trusted = true;
-    config.projects.app!.env = { PROJECT_ONLY: "project", SHARED: "project" };
-    core = new Yuzhicai({
-      db, config, store, backend: () => backend,
-      snapshotsDir: join(directory, "snapshots"), jobsDir: join(directory, "jobs"), env: { AUTH_TOKEN: "real-canary" },
-    });
-    const restored = vi.spyOn(backend, "restore");
-    const env = {
-      HTTPS_PROXY: "http://proxy.example.test:1080",
-      COMMON_ONLY: "common",
-      AUTH_ONLY: "selected",
-      PROJECT_ONLY: "project",
-      SHARED: "project",
-      NO_PROXY: "localhost,127.0.0.1,nexus.example.test",
-      no_proxy: "localhost,127.0.0.1,nexus.example.test",
-    };
-
+  it("refreshes Git and mise with the snapshot phase, then delivers with the runtime phase", async () => {
+    config.authorizations = structuredClone(privateAuthorizations);
+    config.projects.app = privateProject();
+    core = newCore({ GIT_TOKEN: "git-canary", NEXUS_PASSWORD: "nexus-canary" });
     seedSnapshot();
+    const restored = vi.spyOn(backend, "restore");
+    const applied = vi.spyOn(backend, "applyNetwork");
+    const exec = vi.spyOn(backend, "exec");
+
+    const result = await core.run({ project: "app", command: ["mise", "--version"] });
+
+    // 1–2. The snapshot was restored with the access it was prepared with.
+    const [snapshot, restoreOptions] = restored.mock.calls[0]!;
+    expect(snapshot).toEqual({ ref: "opaque:snapshot-1" });
+    expect(Object.keys(restoreOptions.network.headers)).toEqual(["git.example.test", "nexus.example.test"]);
+    expect(restoreOptions.env).toEqual({
+      GITLAB_PHASE: "snapshot", NEXUS_PHASE: "both", SNAPSHOT_ONLY: "prepare",
+      NO_PROXY: `${loopback},git.example.test,nexus.example.test`, no_proxy: `${loopback},git.example.test,nexus.example.test`,
+    });
+    const argv = backend.commands.map(({ argv }) => argv);
+    expect(argv).toEqual(expect.arrayContaining([
+      ["git", "fetch", "--prune", "origin"],
+      ["git", "reset", "--hard", "origin/HEAD"],
+      ["mise", "install"],
+      ["mise", "run", "prepare"],
+    ]));
+    // 3. Every earlier credential is replaced by what the runtime phase selects ...
+    expect(applied).toHaveBeenCalledTimes(1);
+    expect(applied.mock.calls[0]?.[1].headers).toEqual({ "nexus.example.test": { Authorization: expect.stringMatching(/^Basic /) } });
+    // ... so commands before the switch see the snapshot environment and the rest see the runtime one.
+    const runtimeEnv = {
+      NEXUS_PHASE: "both", RUNTIME_ONLY: "run",
+      NO_PROXY: `${loopback},nexus.example.test`, no_proxy: `${loopback},nexus.example.test`,
+    };
+    const switchOrder = applied.mock.invocationCallOrder[0]!;
+    for (const [index, call] of exec.mock.calls.entries()) {
+      const beforeSwitch = exec.mock.invocationCallOrder[index]! < switchOrder;
+      expect(call[1].env).toEqual(beforeSwitch ? restoreOptions.env : runtimeEnv);
+    }
+    const resetIndex = argv.findIndex((entry) => entry[1] === "reset");
+    expect(resetIndex).toBeGreaterThan(argv.findIndex((entry) => entry[1] === "fetch"));
+    expect(resetIndex).toBeLessThan(argv.findIndex((entry) => entry[1] === "install"));
+    expect(argv.at(-1)).toEqual(["mise", "exec", "--", "mise", "--version"]);
+    // 4. The delivered sandbox is initialized for the runtime phase.
+    expect(backend.commands.findLast(({ label }) => label === "initialize project shell")?.env).toEqual(runtimeEnv);
+    expect(result.descriptor).toMatchObject({ backend: "aliyun", driver: "e2b", commit: "a82f9c1" });
+    expect(listJobs(db)[0]).toMatchObject({ type: "run", status: "succeeded", currentStep: "completed", backendId: "aliyun" });
+    const log = await readFile(join(directory, "jobs", `${listJobs(db)[0]!.id}.log`), "utf8");
+    expect(log).toContain("apply runtime authorizations");
+    expect(log).not.toContain("git-canary");
+    expect(log).not.toContain("nexus-canary");
+  });
+
+  it("checks out a requested ref with the snapshot phase's Git access", async () => {
+    config.authorizations = structuredClone(privateAuthorizations);
+    config.projects.app = privateProject({ branch: "main" });
+    core = newCore({ GIT_TOKEN: "git-canary", NEXUS_PASSWORD: "nexus-canary" });
+    seedSnapshot();
+    await core.run({ project: "app", ref: "feature/demo", command: ["true"] });
+    const argv = backend.commands.map(({ argv }) => argv);
+    expect(argv).toContainEqual(["git", "checkout", "--detach", "feature/demo"]);
+    expect(argv.some(([, operation]) => operation === "reset")).toBe(false);
+    expect(backend.appliedNetworks.at(-1)?.headers).not.toHaveProperty("git.example.test");
+  });
+
+  it("applies the runtime authorizations only after the refresh and before delivery", async () => {
+    config.authorizations = structuredClone(privateAuthorizations);
+    config.projects.app = privateProject();
+    core = newCore({ GIT_TOKEN: "git-canary", NEXUS_PASSWORD: "nexus-canary" });
+    seedSnapshot();
+    const descriptor = await core.detach({ project: "app" });
+    expect(descriptor.sandboxId).toBe("vm-1");
+    expect(backend.destroyed).toEqual([]);
+    expect(backend.operations.slice(0, 1)).toEqual([expect.stringMatching(/^restore:opaque:snapshot-1$/)]);
+    expect(backend.operations.at(-1)).toBe("apply-network");
+    expect(backend.commands.at(-1)?.argv).toEqual(["git", "rev-parse", "HEAD"]);
+    expect(getJob(db, listJobs(db)[0]!.id)).toMatchObject({ status: "succeeded", currentStep: "delivered" });
+  });
+
+  it("cleans up and redacts when the runtime authorizations cannot be applied", async () => {
+    config.authorizations = structuredClone(privateAuthorizations);
+    config.projects.app = privateProject();
+    core = newCore({ GIT_TOKEN: "git-canary", NEXUS_PASSWORD: "nexus-canary" });
+    seedSnapshot();
+    backend.applyNetwork = async () => { throw new Error("provider rejected git-canary and nexus-canary"); };
+    await expect(core.run({ project: "app", command: ["true"] })).rejects.toThrow(/provider rejected \[REDACTED\] and \[REDACTED\]/);
+    expect(backend.destroyed).toEqual(["vm-1"]);
+    const job = listJobs(db)[0]!;
+    expect(job).toMatchObject({ status: "failed", currentStep: "apply runtime authorizations" });
+    expect(job.error).not.toContain("canary");
+    expect(backend.commands.map(({ argv }) => argv)).toContainEqual(["mise", "run", "prepare"]);
+    expect(backend.commands.map(({ argv }) => argv.at(-1))).not.toContain("true");
+  });
+
+  it("merges common and runtime authorization env for the delivered sandbox", async () => {
+    config.defaults.env = { HTTPS_PROXY: "http://proxy.example.test:1080", COMMON_ONLY: "common", SHARED: "common" };
+    config.authorizations.selected = {
+      host: "nexus.example.test", type: "header", args: { header: "X-Key", value: "env:AUTH_TOKEN" },
+      availableInRuntime: true, env: { AUTH_ONLY: "selected", SHARED: "authorization" },
+    };
+    config.authorizations.unused = {
+      host: "unused.example.test", type: "header", args: { header: "X-Key", value: "env:AUTH_TOKEN" },
+      availableInRuntime: true, env: { UNSELECTED: "unused" },
+    };
+    config.projects.app!.trusted = true;
+    config.projects.app!.runtime.authorizations = ["selected"];
+    config.projects.app!.runtime.envs = { PROJECT_ONLY: "project", SHARED: "project" };
+    core = newCore({ AUTH_TOKEN: "real-canary" });
+    seedSnapshot();
+    const restored = vi.spyOn(backend, "restore");
+    const runtimeEnv = {
+      HTTPS_PROXY: "http://proxy.example.test:1080", COMMON_ONLY: "common", AUTH_ONLY: "selected",
+      PROJECT_ONLY: "project", SHARED: "project", NO_PROXY: `${loopback},nexus.example.test`, no_proxy: `${loopback},nexus.example.test`,
+    };
     await core.run({ project: "app", command: ["java", "-version"] });
-    const launched = await core.launch({ project: "app" });
-    await launched.dispose();
     await core.detach({ project: "app" });
 
-    expect(restored).toHaveBeenCalledTimes(3);
-    for (const call of restored.mock.calls) {
-      expect(call[1]).toMatchObject({ env });
-      expect(JSON.stringify(call[1].env)).not.toContain("real-canary");
+    expect(restored).toHaveBeenCalledTimes(2);
+    for (const [, options] of restored.mock.calls) {
+      expect(options.env).toMatchObject({ COMMON_ONLY: "common", SHARED: "common", NO_PROXY: loopback, no_proxy: loopback });
+      expect(options.env).not.toHaveProperty("AUTH_ONLY");
     }
-    expect(backend.commands.length).toBeGreaterThan(0);
-    for (const command of backend.commands) {
-      expect(command.env).toEqual(env);
+    // The delivered sandbox runs its shell initialization and every later command with the runtime environment.
+    for (const command of backend.commands.slice(-2)) {
+      expect(command.env).toEqual(runtimeEnv);
       expect(command.env).not.toHaveProperty("UNSELECTED");
       expect(JSON.stringify(command.env)).not.toContain("real-canary");
     }
-    expect(backend.commands).toContainEqual(expect.objectContaining({
-      argv: ["mise", "exec", "--", "java", "-version"], env,
-    }));
+    expect(backend.commands).toContainEqual(expect.objectContaining({ argv: ["mise", "exec", "--", "java", "-version"], env: runtimeEnv }));
   });
 
   it("cleans up the sandbox when a foreground command is cancelled", async () => {
     seedSnapshot();
     const controller = new AbortController();
     const cancellable = new Yuzhicai({
-      db, config, store, backend: () => backend, snapshotsDir: join(directory, "snapshots"),
-      jobsDir: join(directory, "jobs"), env: {}, signal: controller.signal,
+      db, config, store, backend: () => backend, jobsDir: join(directory, "jobs"), env: {}, signal: controller.signal,
     });
     let started = false;
     backend.execHandler = async (command) => {
@@ -274,13 +451,6 @@ describe("Yuzhicai environment consumption", () => {
     expect(backend.operations).toEqual([]);
   });
 
-  it("delivers a detached sandbox only after initialization", async () => {
-    seedSnapshot();
-    const descriptor = await core.detach({ project: "app" });
-    expect(descriptor.sandboxId).toBe("vm-1");
-    expect(backend.destroyed).toEqual([]);
-  });
-
   it("fails closed when detached lifetime is unsupported or unverified", async () => {
     const capabilities = backend.capabilities();
     vi.spyOn(backend, "capabilities").mockReturnValue({
@@ -294,16 +464,16 @@ describe("Yuzhicai environment consumption", () => {
 describe("Yuzhicai.recover", () => {
   it("interrupts stale jobs and never destroys delivered sandboxes", async () => {
     createJob(db, {
-      id: "stale-job", type: "prepare", projectId: "app", backendId: "local", status: "running",
+      id: "stale-job", type: "prepare", projectId: "app", backendId: "aliyun", status: "running",
       currentStep: "snapshot", attempt: 1, createdAt: "2020-01-01T00:00:00.000Z",
       startedAt: "2020-01-01T00:00:00.000Z", finishedAt: null, error: null, result: null,
     });
     registerManagedSandbox(db, {
-      id: "temporary", backendId: "local", providerSandboxRef: "vm-temp", jobId: "stale-job",
+      id: "temporary", backendId: "aliyun", providerSandboxRef: "vm-temp", jobId: "stale-job",
       status: "preparing", createdAt: "2020-01-01T00:00:00.000Z", expiresAt: null, metadata: "{}",
     });
     registerManagedSandbox(db, {
-      id: "delivered", backendId: "local", providerSandboxRef: "vm-delivered", jobId: null,
+      id: "delivered", backendId: "aliyun", providerSandboxRef: "vm-delivered", jobId: null,
       status: "delivered", createdAt: "2020-01-01T00:00:00.000Z", expiresAt: null, metadata: "{}",
     });
 

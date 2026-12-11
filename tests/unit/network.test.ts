@@ -1,23 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { parseConfig, type NetworkProfile } from "../../src/config/schema.js";
+import {
+  authorizationHeaderName,
+  authorizationSecretReference,
+  parseConfig,
+  phaseNetworkProfile,
+  type Authorization,
+} from "../../src/config/schema.js";
 import { redact, resolveSecret, safeErrorMessage } from "../../src/network/secrets.js";
 import { networkSecretValues, resolveNetworkProfile } from "../../src/network/profiles.js";
-import { compileNetworkProfile as compileGondolinNetwork } from "../../src/backends/gondolin/network.js";
 
-function compileNetworkProfile(profile: NetworkProfile, env: Record<string, string>) {
-  return compileGondolinNetwork(resolveNetworkProfile(profile, env));
-}
-
-function profile(overrides: Partial<NetworkProfile> = {}): NetworkProfile {
-  return {
-    denied: [],
-    headers: {
-      "git.example.test": { Authorization: "env:GIT_TOKEN" },
-    },
-    paths: {},
-    ...overrides,
-  };
-}
+const project = (overrides: Record<string, unknown> = {}) => ({
+  repository: "https://git.example.test/team/app.git", enabled: true, trusted: true,
+  snapshot: { authorizations: [], envs: {} }, runtime: { authorizations: [], envs: {} }, ...overrides,
+});
 
 describe("resolveSecret", () => {
   it("resolves only non-empty environment references", () => {
@@ -38,86 +33,28 @@ describe("resolveSecret", () => {
   });
 });
 
-describe("compileNetworkProfile", () => {
-  it("sets placeholders for the exact host without exposing real values", async () => {
-    const compiled = compileNetworkProfile(profile(), { GIT_TOKEN: "real-secret" });
-    const request = new Request("https://git.example.test/team/repo", {
-      headers: { Authorization: "dummy" },
-    });
-    await compiled.injectHeaders(request);
-    expect(request.headers.get("authorization")).toBe(compiled.placeholders[0]);
-    expect(compiled.placeholders[0]).not.toBe("real-secret");
-    expect(JSON.stringify(compiled.env)).not.toContain("real-secret");
-    expect(compiled.env).toEqual({ YZC_HEADER_0: compiled.placeholders[0] });
+describe("authorizations", () => {
+  it("names the header and the secret reference of each recipe", () => {
+    const recipes: Authorization[] = [
+      { host: "git.example.test", type: "gitlab", args: { token: "env:GITLAB_PAT" }, availableInRuntime: false },
+      { host: "nexus.example.test", type: "basic_auth", args: { userName: "reader", password: "env:NEXUS_PASSWORD" }, availableInRuntime: true },
+      { host: "registry.example.test", type: "header", args: { header: "X-Api-Key", value: "env:API_KEY" }, availableInRuntime: true },
+    ];
+    expect(recipes.map(authorizationHeaderName)).toEqual(["Authorization", "Authorization", "X-Api-Key"]);
+    expect(recipes.map(authorizationSecretReference)).toEqual(["env:GITLAB_PAT", "env:NEXUS_PASSWORD", "env:API_KEY"]);
   });
 
-  it("replaces existing headers case-insensitively", async () => {
-    const compiled = compileNetworkProfile(profile({
-      headers: { "git.example.test": { "X-AUTH-Token": "env:GIT_TOKEN" } },
-    }), { GIT_TOKEN: "real-secret" });
-    const request = new Request("https://GIT.EXAMPLE.test/repo", { headers: { "x-auth-token": "dummy" } });
-    await compiled.injectHeaders(request);
-    expect(request.headers.get("X-Auth-Token")).toBe(compiled.placeholders[0]);
-  });
-
-  it("does not inject credentials into another host or redirect target", async () => {
-    const compiled = compileNetworkProfile(profile(), { GIT_TOKEN: "real-secret" });
-    const request = new Request("https://other.example.test/repo", { headers: { Authorization: "dummy" } });
-    await compiled.injectHeaders(request);
-    expect(request.headers.get("authorization")).toBe("dummy");
-    expect(compiled.secretValues).toEqual(["real-secret"]);
-  });
-
-  it("enforces denied exact hosts without denying subdomains", async () => {
-    const compiled = compileNetworkProfile(profile({ denied: ["blocked.example.test"] }), { GIT_TOKEN: "secret" });
-    expect(await compiled.httpHooks.isRequestAllowed?.(new Request("https://blocked.example.test/"))).toBe(false);
-    expect(await compiled.httpHooks.isRequestAllowed?.(new Request("https://sub.blocked.example.test/"))).toBe(true);
-  });
-
-  it("applies deny rules before allow path rules with segment boundaries", async () => {
-    const compiled = compileNetworkProfile(profile({
-      paths: {
-        "git.example.test": { allow: ["/team"], deny: ["/team/private"] },
-      },
-    }), { GIT_TOKEN: "secret" });
-    expect(() => compiled.injectHeaders(new Request("https://git.example.test/team/repo"))).not.toThrow();
-    expect(() => compiled.injectHeaders(new Request("https://git.example.test/team/private/repo"))).toThrow(/path/i);
-    expect(() => compiled.injectHeaders(new Request("https://git.example.test/teamwork/repo"))).toThrow(/path/i);
-  });
-
-  it("distinguishes an omitted allowlist from an explicit empty allowlist", () => {
-    const open = compileNetworkProfile(profile({ headers: {} }), {});
-    const closed = compileNetworkProfile(profile({ allowed: [], headers: {} }), {});
-    expect(open.egressAllowlist).toBeNull();
-    expect(closed.egressAllowlist).toEqual([]);
-  });
-
-  it("resolves the current environment on every compilation for credential rotation", () => {
-    const env = { GIT_TOKEN: "old-secret" };
-    const oldProfile = compileNetworkProfile(profile(), env);
-    env.GIT_TOKEN = "new-secret";
-    const newProfile = compileNetworkProfile(profile(), env);
-    expect(oldProfile.secretValues).toEqual(["old-secret"]);
-    expect(newProfile.secretValues).toEqual(["new-secret"]);
-    expect(newProfile.env).not.toEqual(oldProfile.env);
-  });
-
-  it("fails before VM creation when any secret is missing", () => {
-    expect(() => compileNetworkProfile(profile(), {})).toThrow(/GIT_TOKEN/);
-  });
-});
-
-describe("authorization recipes", () => {
   it("resolves GitLab, GitHub, Basic Auth and custom headers from host secrets", () => {
     const config = parseConfig({
-      "network-profiles": { gitlab: { authorization: [
-        { host: "GIT.EXAMPLE.TEST", type: "gitlab", args: ["env:GITLAB_PAT"] },
-        { host: "github.com", type: "github", args: ["env:GITHUB_PAT"] },
-        { host: "nexus.example.test", type: "basic_auth", args: ["reader", "env:NEXUS_PASSWORD"] },
-        { host: "GIT.EXAMPLE.TEST", type: "header", args: ["X-Api-Key", "env:API_KEY"] },
-      ] } },
+      authorizations: {
+        gitlab: { host: "GIT.EXAMPLE.TEST", type: "gitlab", args: { token: "env:GITLAB_PAT" }, availableInRuntime: true },
+        github: { host: "github.com", type: "github", args: { token: "env:GITHUB_PAT" }, availableInRuntime: true },
+        nexus: { host: "nexus.example.test", type: "basic_auth", args: { userName: "reader", password: "env:NEXUS_PASSWORD" }, availableInRuntime: true },
+        registry: { host: "git.example.test", type: "header", args: { header: "X-Api-Key", value: "env:API_KEY" }, availableInRuntime: true },
+      },
+      projects: { app: project({ runtime: { authorizations: ["gitlab", "github", "nexus", "registry"], envs: {} } }) },
     });
-    const resolved = resolveNetworkProfile(config["network-profiles"].gitlab!, {
+    const resolved = resolveNetworkProfile(phaseNetworkProfile(config, "app", "runtime"), {
       GITLAB_PAT: "gitlab-pat", GITHUB_PAT: "github-pat", NEXUS_PASSWORD: "pass", API_KEY: "key",
     });
     const gitlab = Buffer.from("oauth2:gitlab-pat").toString("base64");
@@ -126,30 +63,61 @@ describe("authorization recipes", () => {
     expect(resolved.headers["git.example.test"]).toEqual({ Authorization: `Basic ${gitlab}`, "X-Api-Key": "key" });
     expect(resolved.headers["github.com"]).toEqual({ Authorization: `Basic ${github}` });
     expect(resolved.headers["nexus.example.test"]).toEqual({ Authorization: `Basic ${nexus}` });
-    expect(networkSecretValues(resolved)).toEqual(expect.arrayContaining(["gitlab-pat", "github-pat", gitlab, github, "key"]));
+    expect(networkSecretValues(resolved)).toEqual(expect.arrayContaining([
+      "gitlab-pat", gitlab, "github-pat", github, "pass", nexus, "key",
+    ]));
     expect(resolved).not.toHaveProperty("authorization");
   });
 
+  it("keeps each phase to its own authorizations and merges the selected host rules", () => {
+    const config = parseConfig({
+      authorizations: {
+        gitlab: { host: "git.example.test", type: "gitlab", args: { token: "env:GITLAB_PAT" }, availableInRuntime: false },
+        nexus: { host: "nexus.example.test", type: "basic_auth", args: { userName: "reader", password: "env:NEXUS_PASSWORD" }, availableInRuntime: true },
+      },
+      "network-profiles": { restricted: { allowed: ["git.example.test", "nexus.example.test"] } },
+      projects: { app: project({
+        network: "restricted",
+        snapshot: { authorizations: ["gitlab", "nexus"], envs: {} },
+        runtime: { authorizations: ["nexus"], envs: {} },
+      }) },
+    });
+    const env = { GITLAB_PAT: "gitlab-pat", NEXUS_PASSWORD: "pass" };
+    expect(resolveNetworkProfile(phaseNetworkProfile(config, "app", "snapshot"), env).headers).toHaveProperty("git.example.test");
+    const runtime = resolveNetworkProfile(phaseNetworkProfile(config, "app", "runtime"), env);
+    expect(runtime.headers).not.toHaveProperty("git.example.test");
+    expect(runtime.allowed).toEqual(["git.example.test", "nexus.example.test"]);
+    expect(() => resolveNetworkProfile(phaseNetworkProfile(config, "app", "snapshot"), { NEXUS_PASSWORD: "pass" })).toThrow(/GITLAB_PAT/);
+  });
+
   it("requires trust and rejects duplicate Authorization for the same host", () => {
-    const authorization = [{ host: "git.example.test", type: "basic_auth", args: ["oauth2", "env:GITLAB_PAT"] }];
+    const authorization = { host: "git.example.test", type: "basic_auth", args: { userName: "oauth2", password: "env:GITLAB_PAT" } };
     expect(() => parseConfig({
-      "network-profiles": { git: { authorization } },
-      projects: { app: { repository: "https://git.example.test/app.git", network: "git" } },
+      authorizations: { git: authorization },
+      projects: { app: project({ trusted: false, snapshot: { authorizations: ["git"], envs: {} } }) },
     })).toThrow(/trusted/i);
     expect(() => parseConfig({
-      "network-profiles": { git: { authorization, headers: { "git.example.test": { authorization: "env:OTHER" } } } },
+      authorizations: { git: authorization, legacy: { host: "GIT.example.test", type: "header", args: { header: "authorization", value: "env:LEGACY" } } },
+      projects: { app: project({ snapshot: { authorizations: ["git", "legacy"], envs: {} } }) },
     })).toThrow(/duplicate/i);
   });
 
   it("checks custom header names, secret references and case-insensitive conflicts", () => {
-    const entry = { host: "git.example.test", type: "header" };
-    const profile = (args: string[]) => ({
-      "network-profiles": { git: {
-        authorization: [{ ...entry, args }], headers: { [entry.host]: { "X-API-KEY": "env:OTHER" } },
-      } },
+    const entry = { host: "git.example.test", type: "header" } as const;
+    const config = (args: Record<string, unknown>) => ({
+      authorizations: {
+        api: { ...entry, args },
+        other: { ...entry, args: { header: "X-API-KEY", value: "env:OTHER" } },
+      },
+      projects: { app: project({ snapshot: { authorizations: ["api", "other"], envs: {} } }) },
     });
-    expect(() => parseConfig(profile(["x-api-key", "env:KEY"]))).toThrow(/duplicate x-api-key/i);
-    expect(() => parseConfig(profile(["Invalid Header", "env:KEY"]))).toThrow(/invalid header name/i);
-    expect(() => parseConfig(profile(["Other", "literal"]))).toThrow(/env:/i);
+    expect(() => parseConfig(config({ header: "x-api-key", value: "env:KEY" }))).toThrow(/duplicate x-api-key/i);
+    expect(() => parseConfig(config({ header: "Invalid Header", value: "env:KEY" }))).toThrow(/invalid header name/i);
+    expect(() => parseConfig(config({ header: "X-Api-Key", value: "literal" }))).toThrow(/env:/);
+    // The same header on different hosts is not a conflict.
+    expect(parseConfig({
+      authorizations: { api: { ...entry, args: { header: "X-Api-Key", value: "env:KEY" } }, other: { ...entry, host: "nexus.example.test", args: { header: "X-Api-Key", value: "env:OTHER" } } },
+      projects: { app: project({ snapshot: { authorizations: ["api", "other"], envs: {} } }) },
+    }).authorizations).toHaveProperty("other");
   });
 });

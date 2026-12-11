@@ -29,10 +29,24 @@ export interface BuiltTemplate {
   templateId: string;
 }
 
+const officialBaseImage = (region: string) => `fc-e2b-registry.${region}.cr.aliyuncs.com/runtime-v2/base:v0.1.5`;
+
 export function templateRequest(build: AliyunTemplateSpec, name: string) {
   const exports = Object.keys(build.env ?? {}).sort().map((name) =>
     name + "='" + build.env![name]!.replaceAll("'", "'\"'\"'") + "'");
   const tools = exports.length ? `export ${exports.join(" ")} && ${installTools}` : installTools;
+  const vpc = build.vpcId !== undefined;
+  const vSwitches = [...new Set(build.vSwitchIds ?? [])].sort();
+  // A custom image already contains the tools and the default user, so it skips installation steps.
+  const custom = build.image !== undefined;
+  const registry: { registryType?: "oci"; registryConfig?: { networkConfig?: object; authConfig?: object } } = !custom ? {} : {
+    registryType: "oci",
+    ...(vpc ? { registryConfig: { networkConfig: {
+      vpcId: build.vpcId,
+      vSwitchId: vSwitches[0],
+      securityGroupId: build.securityGroupId,
+    } } } : {}),
+  };
   return {
     teamID: build.teamId,
     name,
@@ -41,26 +55,17 @@ export function templateRequest(build: AliyunTemplateSpec, name: string) {
       memorySize: build.memoryGiB * 1024,
       diskSize: build.diskGiB * 1024,
       internetAccess: build.internetAccess,
-      ...(build.vpc ? { vpcConfig: {
-        vpcId: build.vpc.id,
-        vSwitchIds: [...new Set(build.vpc.vSwitchIds)].sort(),
-        securityGroupId: build.vpc.securityGroupId,
+      ...(vpc ? { vpcConfig: {
+        vpcId: build.vpcId,
+        vSwitchIds: vSwitches,
+        securityGroupId: build.securityGroupId,
       } } : {}),
       sandboxConfig: {
         generation: 2,
         osType: "linux-amd64",
-        image: build.image ?? `fc-e2b-registry.${build.region}.cr.aliyuncs.com/runtime-v2/base:v0.1.5`,
-        ...(build.registryAuth ? {
-          registryType: "oci",
-          registryConfig: {
-            ...(build.vpc ? { networkConfig: {
-              vpcId: build.vpc.id,
-              vSwitchId: [...new Set(build.vpc.vSwitchIds)].sort()[0]!,
-              securityGroupId: build.vpc.securityGroupId,
-            } } : {}),
-          },
-        } : {}),
-        steps: build.prebuilt ? [
+        image: build.image ?? officialBaseImage(build.region),
+        ...registry,
+        steps: custom ? [
           { type: "USER", args: ["user"] },
         ] : [
           { type: "RUN", args: [tools, "root"] },
@@ -121,21 +126,27 @@ async function selectTemplate(api: TemplateApi, build: AliyunTemplateSpec, finge
   return api.create(templateRequest(build, name), fingerprint);
 }
 
-export function readTemplateCredentials(env: SecretEnvironment) {
-  const accessKeyId = env.ALIBABA_CLOUD_ACCESS_KEY_ID?.trim();
-  const accessKeySecret = env.ALIBABA_CLOUD_ACCESS_KEY_SECRET?.trim();
-  const securityToken = env.ALIBABA_CLOUD_SECURITY_TOKEN?.trim();
-  if (!accessKeyId || !accessKeySecret) {
-    const missing = [
-      ...(!accessKeyId ? ["ALIBABA_CLOUD_ACCESS_KEY_ID"] : []),
-      ...(!accessKeySecret ? ["ALIBABA_CLOUD_ACCESS_KEY_SECRET"] : []),
-    ];
+function requiredSecret(reference: string, env: SecretEnvironment): string {
+  try {
+    return resolveSecret(reference, env);
+  } catch (error) {
+    // A present but malformed value keeps its own diagnosis; a missing one is named by reference, never by value.
+    const malformed = error instanceof Error && /newline/.test(error.message);
     throw new YuzhicaiError(
-      `Missing Aliyun template build credentials: ${missing.join(", ")}`,
+      malformed ? error.message : `Missing Aliyun template build credential: ${reference}`,
       2,
-      "Set the missing environment variables explicitly or load them with node --env-file.",
+      "Set the environment variable explicitly or load it with node --env-file.",
     );
   }
+}
+
+/** Resolve the RAM credentials before any template OpenAPI call. An AccessKey ID may be a literal. */
+export function readTemplateCredentials(build: Pick<AliyunTemplateSpec, "accessKeyId" | "accessKeySecret">, env: SecretEnvironment) {
+  const accessKeyId = build.accessKeyId.startsWith("env:")
+    ? requiredSecret(build.accessKeyId, env).trim()
+    : build.accessKeyId;
+  const accessKeySecret = requiredSecret(build.accessKeySecret, env).trim();
+  const securityToken = env.ALIBABA_CLOUD_SECURITY_TOKEN?.trim();
   return { accessKeyId, accessKeySecret, ...(securityToken ? { securityToken } : {}) };
 }
 
@@ -143,12 +154,12 @@ export function readTemplateRegistryAuth(build: AliyunTemplateSpec, env: SecretE
   if (!build.registryAuth) return undefined;
   return {
     userName: build.registryAuth.username,
-    password: resolveSecret(build.registryAuth.password, env),
+    password: requiredSecret(build.registryAuth.password, env),
   };
 }
 
 function aliyunApi(build: AliyunTemplateSpec, env: SecretEnvironment): TemplateApi {
-  const credentials = readTemplateCredentials(env);
+  const credentials = readTemplateCredentials(build, env);
   const registryAuth = readTemplateRegistryAuth(build, env);
   const sdk = require("@alicloud/sandbox20260820") as typeof import("@alicloud/sandbox20260820");
   const { $OpenApiUtil } = require("@alicloud/openapi-core") as typeof import("@alicloud/openapi-core");
@@ -178,16 +189,14 @@ function aliyunApi(build: AliyunTemplateSpec, env: SecretEnvironment): TemplateA
     },
 
     async create(request, fingerprint) {
+      const sandboxConfig = request.runtimeConfig.sandboxConfig;
       const authenticatedRequest = registryAuth ? {
         ...request,
         runtimeConfig: {
           ...request.runtimeConfig,
           sandboxConfig: {
-            ...request.runtimeConfig.sandboxConfig,
-            registryConfig: {
-              ...request.runtimeConfig.sandboxConfig.registryConfig,
-              authConfig: registryAuth,
-            },
+            ...sandboxConfig,
+            registryConfig: { ...sandboxConfig.registryConfig, authConfig: registryAuth },
           },
         },
       } : request;
@@ -208,19 +217,24 @@ function aliyunApi(build: AliyunTemplateSpec, env: SecretEnvironment): TemplateA
   };
 }
 
+function registryPassword(build: AliyunTemplateSpec, env: SecretEnvironment): string | undefined {
+  const reference = build.registryAuth?.password;
+  return reference?.startsWith("env:") ? env[reference.slice(4)] : undefined;
+}
+
 export class AliyunTemplateBuilder {
   constructor(
     private readonly db: AppDatabase,
-    private readonly build: AliyunTemplateSpec,
+    private readonly spec: AliyunTemplateSpec,
     private readonly createApi?: () => TemplateApi,
     private readonly env: SecretEnvironment = process.env,
   ) {}
 
   async ensure(signal?: AbortSignal, size?: string, { rebuild = false } = {}): Promise<BuiltTemplate> {
-    if (size && !(this.build.sizes ?? [aliyunTemplateAlias(this.build)]).includes(size)) {
+    if (size && !(this.spec.specs ?? [aliyunTemplateAlias(this.spec)]).includes(size)) {
       throw new YuzhicaiError(`Aliyun template size ${size} is not configured`, 2);
     }
-    const build = size ? { ...this.build, ...parseAliyunTemplateSize(size) } : this.build;
+    const build = size ? { ...this.spec, ...parseAliyunTemplateSize(size) } : this.spec;
     const { region, teamId } = build;
     const alias = aliyunTemplateAlias(build);
     const fingerprint = templateFingerprint(build);
@@ -230,12 +244,12 @@ export class AliyunTemplateBuilder {
     const stopHeartbeat = keepLeaseAlive(this.db, lease);
     try {
       const stored = this.db.select().from(aliyunTemplates).where(identity).get();
-      const api = this.createApi ? this.createApi() : aliyunApi(this.build, this.env);
+      const api = this.createApi ? this.createApi() : aliyunApi(build, this.env);
       signal?.throwIfAborted();
       const cached = !rebuild && stored?.fingerprint === fingerprint ? stored.templateId : undefined;
       const templateId = cached ?? await selectTemplate(api, build, fingerprint, rebuild);
 
-      const deadline = Date.now() + this.build.buildTimeoutMs;
+      const deadline = Date.now() + this.spec.buildTimeoutMs;
       do {
         signal?.throwIfAborted();
         const status = await api.status(templateId);
@@ -258,13 +272,11 @@ export class AliyunTemplateBuilder {
       throw new ProviderError(`Timed out waiting for Aliyun template ${alias} (${templateId}). Retry to continue waiting.`);
     } catch (error) {
       if (error instanceof YuzhicaiError || signal?.aborted) throw error;
-      const registryReference = this.build.registryAuth?.password;
-      const registryPassword = registryReference?.startsWith("env:") ? this.env[registryReference.slice(4)] : undefined;
       const secrets = [
         this.env.ALIBABA_CLOUD_ACCESS_KEY_ID?.trim(),
         this.env.ALIBABA_CLOUD_ACCESS_KEY_SECRET?.trim(),
         this.env.ALIBABA_CLOUD_SECURITY_TOKEN?.trim(),
-        registryPassword,
+        registryPassword(this.spec, this.env),
       ].filter((value): value is string => Boolean(value));
       throw new ProviderError(safeErrorMessage(error, secrets));
     } finally {
@@ -274,7 +286,7 @@ export class AliyunTemplateBuilder {
   }
 
   async #acquire(lease: LeaseInput, signal?: AbortSignal): Promise<void> {
-    const deadline = Date.now() + this.build.buildTimeoutMs;
+    const deadline = Date.now() + this.spec.buildTimeoutMs;
     do {
       signal?.throwIfAborted();
       const current = createLease(lease.resourceType, lease.resourceRef, lease.owner);

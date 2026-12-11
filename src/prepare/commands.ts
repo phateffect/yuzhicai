@@ -68,15 +68,21 @@ export function hostsInitialization(hosts: Record<string, string[]> | undefined,
   };
 }
 
+/**
+ * Git and mise steps for a workspace. A clean prepare clones; an incremental one refreshes. A
+ * restored sandbox without runtime Git access keeps the commit captured by its snapshot.
+ */
 export function workspaceCommands(
   project: ProjectSpec,
-  source: { clone: true } | { clone: false; ref?: string },
+  source: { clone: true } | { clone: false; ref?: string; refresh?: boolean },
   aliyunCredentials = false,
 ): Command[] {
   const cwd = project.workspace!;
   const git: Command[] = source.clone
     ? [{ argv: ["mkdir", "-p", posix.dirname(cwd)] }, { argv: cloneCommand(project) }]
-    : [{ argv: fetchCommand(), cwd }, { argv: source.ref ? checkoutCommand(source.ref) : resetCommand(project), cwd }];
+    : source.refresh === false
+      ? []
+      : [{ argv: fetchCommand(), cwd }, { argv: source.ref ? checkoutCommand(source.ref) : resetCommand(project), cwd }];
   const mise = miseCommands(project).map((argv): Command => ({ argv, cwd }));
   if (aliyunCredentials) mise.splice(-1, 0, { argv: aliyunJavaTrust, cwd, label: "trust Aliyun egress CA in project JDK" });
   return [...git, ...mise];

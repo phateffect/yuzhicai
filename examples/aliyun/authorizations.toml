@@ -1,0 +1,20 @@
+# Credential references. Real values stay in the host environment, and each recipe targets one exact host.
+[authorizations.gitlab]
+host = "git.leyantech.com"
+type = "gitlab"
+args = { token = "env:GITLAB_PAT" }
+# availableInRuntime = false is the default: prepare only.
+
+[authorizations.gitlab.env]
+GIT_TERMINAL_PROMPT = "0"
+
+[authorizations.nexus]
+host = "nexus.leyantech.com"
+type = "basic_auth"
+args = { userName = "readonlyUser", password = "env:NEXUS_PASSWORD" }
+availableInRuntime = true
+
+# Non-secret variables for each project phase that selects this authorization.
+[authorizations.nexus.env]
+ORG_GRADLE_PROJECT_nexusUsername = "fakeUser"
+ORG_GRADLE_PROJECT_nexusPassword = "fakePassword"

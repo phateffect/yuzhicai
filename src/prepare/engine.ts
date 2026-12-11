@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Backend, Command, SandboxRef, SavedSnapshot } from "../backends/types.js";
-import { projectNetworkProfile, type Config } from "../config/schema.js";
+import { backendTemplateRef, phaseNetworkProfile, type Config, type ProjectSpec } from "../config/schema.js";
 import type { SnapshotDescriptor } from "../core/descriptors.js";
 import { ProviderError, YuzhicaiError } from "../core/errors.js";
 import type { AppDatabase } from "../db/database.js";
@@ -16,7 +16,7 @@ import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.
 import { reusableHead, snapshotSource } from "../snapshots/source.js";
 import { safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 import { hostsInitialization, workspaceCommands } from "./commands.js";
-import { projectEnvironment, shellInitialization } from "./environment.js";
+import { phaseEnvironment, shellInitialization } from "./environment.js";
 
 export interface PrepareEngineOptions {
   db: AppDatabase;
@@ -40,14 +40,17 @@ function providerSnapshotName(projectId: string, snapshotId: string): string {
 export class PrepareEngine {
   constructor(private readonly options: PrepareEngineOptions) {}
 
-  async prepare(projectId: string, backendId: string, prepareOptions: PrepareOptions = {}): Promise<SnapshotDescriptor> {
-    const project = this.options.config.projects[projectId];
+  async prepare(projectId: string, prepareOptions: PrepareOptions = {}): Promise<SnapshotDescriptor> {
+    const config = this.options.config;
+    const project = config.projects[projectId];
     if (!project) throw new Error(`Unknown project: ${projectId}`);
-    const profile = projectNetworkProfile(this.options.config, projectId);
-    const backendSpec = this.options.config.backends[backendId];
-    if (!backendSpec) throw new Error(`Unknown backend: ${backendId}`);
+    const backendSpec = config.backend;
+    if (!backendSpec) throw new Error("No [backend] is configured in config.toml");
+    const backendId = backendSpec.provider;
+    const profile = phaseNetworkProfile(config, projectId, "snapshot");
     const backend = this.options.backend(backendId);
     const source = snapshotSource(project, backendSpec);
+    const template = backendTemplateRef(backendSpec);
     const jobId = randomUUID();
     const lease = createLease("prepare", `${projectId}:${backendId}`, jobId);
     if (!acquireLease(this.options.db, lease)) {
@@ -72,7 +75,7 @@ export class PrepareEngine {
       jobCreated = true;
       const network = resolveNetworkProfile(profile, this.options.env);
       secrets = networkSecretValues(network);
-      const env = projectEnvironment(this.options.config, projectId, network);
+      const env = phaseEnvironment(this.options.config, projectId, "snapshot", network);
       const logger = new JobLogger(this.options.jobsDir, jobId, secrets);
       const previous = prepareOptions.clean ? undefined : reusableHead(this.options.db, projectId, backendId, source, Date.now());
       const sandboxOptions = {
@@ -92,7 +95,7 @@ export class PrepareEngine {
         sandbox = await backend.restore({ ref: previous.providerSnapshotRef }, sandboxOptions);
         if (!renewLease(this.options.db, restoreLease)) throw new Error("Restore lease lost");
       } else {
-        sandbox = await backend.create(backendSpec.template, sandboxOptions);
+        sandbox = await backend.create(template, sandboxOptions);
       }
       managedId = registerManagedSandbox(this.options.db, {
         id: randomUUID(), backendId, providerSandboxRef: sandbox.id, jobId, status: "preparing",
@@ -100,7 +103,7 @@ export class PrepareEngine {
       }).id;
 
       await this.#execute(backend, sandbox, { ...hostsInitialization(this.options.config.defaults.hosts), env }, jobId, lease, logger);
-      for (const command of workspaceCommands(project, previous ? { clone: false } : { clone: true }, backendSpec.driver === "e2b" && secrets.length > 0)) {
+      for (const command of workspaceCommands(project, previous ? { clone: false } : { clone: true }, secrets.length > 0)) {
         await this.#execute(backend, sandbox, { ...command, env }, jobId, lease, logger);
       }
       await this.#execute(backend, sandbox, shellInitialization(project, env), jobId, lease, logger);
@@ -111,30 +114,20 @@ export class PrepareEngine {
 
       const snapshotId = randomUUID();
       const createdAt = this.#nextSnapshotTimestamp(projectId, backendId);
-      const row = {
-        id: snapshotId, projectId, backendId, templateRef: previous?.templateRef ?? sandbox.templateRef ?? backendSpec.template, gitCommit: commit, createdAt,
-        status: "pending" as const, metadata: JSON.stringify({ source, workspace: project.workspace, prepareJobId: jobId }),
-      };
-      const reservedRef = backend.pendingSnapshotRef?.(snapshotId);
-      if (reservedRef !== undefined) {
-        pendingId = insertSnapshot(this.options.db, { ...row, providerSnapshotRef: reservedRef }).id;
-      }
       await this.#step("snapshot", jobId, lease, logger);
       nativeSnapshot = await backend.snapshot(sandbox, snapshotId, providerSnapshotName(projectId, snapshotId));
-      const sourceTerminated = backend.capabilities().snapshotTerminatesSource;
-      if (sourceTerminated) sandbox = undefined;
-      const artifact = { providerSnapshotRef: nativeSnapshot.ref, expiresAt: nativeSnapshot.expiresAt ?? null };
-      if (pendingId) {
-        if (!updatePendingSnapshot(this.options.db, pendingId, artifact)) throw new Error("Pending snapshot was lost");
-      } else {
-        pendingId = insertSnapshot(this.options.db, { ...row, ...artifact }).id;
-      }
-      if (sourceTerminated) updateManagedSandbox(this.options.db, managedId, { status: "destroyed" });
+      // The provider owns the snapshot from here; the row stays pending until publication succeeds.
+      pendingId = insertSnapshot(this.options.db, {
+        id: snapshotId, projectId, backendId,
+        templateRef: previous?.templateRef ?? sandbox.templateRef ?? template,
+        gitCommit: commit, createdAt, providerSnapshotRef: nativeSnapshot.ref, expiresAt: nativeSnapshot.expiresAt ?? null,
+        status: "pending", metadata: JSON.stringify({ source, workspace: project.workspace, prepareJobId: jobId }),
+      }).id;
       if (this.options.signal?.aborted) throw new YuzhicaiError("Prepare cancelled", 130, "Retry when ready.");
 
       const descriptor: SnapshotDescriptor = {
-        id: snapshotId, project: projectId, backend: backendId, driver: backendSpec.driver,
-        snapshotRef: nativeSnapshot.ref, commit, workspace: project.workspace!, preparedAt: createdAt, expiresAt: artifact.expiresAt,
+        id: snapshotId, project: projectId, backend: backendId, driver: "e2b",
+        snapshotRef: nativeSnapshot.ref, commit, workspace: project.workspace!, preparedAt: createdAt, expiresAt: nativeSnapshot.expiresAt ?? null,
       };
       this.options.db.$client.transaction(() => {
         publishSnapshot(this.options.db, snapshotId, lease);

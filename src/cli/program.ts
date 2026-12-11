@@ -16,6 +16,8 @@ interface GlobalOptions {
   json?: boolean;
 }
 
+const collect = (value: string, previous: string[]) => [...previous, value];
+
 export async function runCli(
   args: string[],
   options: {
@@ -47,7 +49,7 @@ export async function runCli(
     .name("yzc")
     .description("A mise-native development environment snapshot manager")
     .version(VERSION)
-    .option("--config <path>", "TOML configuration path")
+    .option("--config <path>", "config.toml path; authorizations.toml and runtime.toml sit beside it")
     .option("--state <path>", "runtime state directory")
     .option("--json", "stable JSON output on stdout")
     .showHelpAfterError()
@@ -60,41 +62,45 @@ export async function runCli(
   program.hook("preAction", () => { output.json = Boolean(program.opts<GlobalOptions>().json); });
 
   program.command("add <repository>")
-    .description("register a Git project")
+    .description("register a Git project in runtime.toml")
     .option("--id <id>", "project ID")
-    .option("--backend <backend>", "backend binding")
-    .option("--network <profile>", "network profile")
     .option("--branch <branch>", "default branch")
-    .option("--trusted", "allow credentialed network profiles")
-    .action(async (repository: string, commandOptions: { id?: string; backend?: string; network?: string; branch?: string; trusted?: boolean }) => {
+    .option("--network <profile>", "network profile for both phases")
+    .option("--authorization <name>", "authorization used while preparing the snapshot (repeatable)", collect, [])
+    .option("--runtime-authorization <name>", "authorization available in restored sandboxes (repeatable)", collect, [])
+    .option("--trusted", "allow the project to use authorizations")
+    .action(async (repository: string, commandOptions: {
+      id?: string; network?: string; branch?: string; authorization: string[]; runtimeAuthorization: string[]; trusted?: boolean;
+    }) => {
       const current = await getRuntime(program.opts());
       const id = commandOptions.id ?? projectIdFromRepository(repository);
       const project: ProjectSpec = {
         repository,
-        backends: commandOptions.backend ? [commandOptions.backend] : [],
         enabled: true,
         trusted: Boolean(commandOptions.trusted),
         ...(commandOptions.network ? { network: commandOptions.network } : {}),
         ...(commandOptions.branch ? { branch: commandOptions.branch } : {}),
+        snapshot: { authorizations: commandOptions.authorization, envs: {} },
+        runtime: { authorizations: commandOptions.runtimeAuthorization, envs: {} },
       };
       await current.core.register(id, project);
       output.info(`registered ${id}`);
       output.data({ id, project });
     });
 
-  program.command("rm <project>").action(async (project: string) => {
+  program.command("rm <project>").description("remove a project from runtime.toml").action(async (project: string) => {
     const current = await getRuntime(program.opts());
     await current.core.removeProject(project);
     output.info(`removed ${project}`);
     output.data({ removed: project });
   });
 
-  program.command("ls").action(async () => {
+  program.command("ls").description("list projects").action(async () => {
     const current = await getRuntime(program.opts());
     output.data({ projects: current.core.config.projects });
   });
 
-  program.command("inspect <project>").action(async (project: string) => {
+  program.command("inspect <project>").description("show a project's declared phases and workspace").action(async (project: string) => {
     const current = await getRuntime(program.opts());
     const value = current.core.config.projects[project];
     if (!value) throw new YuzhicaiError(`Unknown project: ${project}`, 2);
@@ -102,56 +108,53 @@ export async function runCli(
   });
 
   program.command("build")
-    .description("build the configured base image or a new version of each Aliyun sandbox template size")
-    .option("--base-image", "build the local image declared in [base-image]")
-    .option("--backend <backend>", "backend ID")
-    .action(async (commandOptions: { baseImage?: boolean; backend?: string }) => {
-      const current = await getRuntime(program.opts());
-      if (commandOptions.baseImage) {
-        if (commandOptions.backend) throw new YuzhicaiError("--backend cannot be combined with --base-image", 2);
-        output.data(await current.core.buildBaseImage(stderr));
-        return;
+    .description("build and push the declared image, then build every declared template spec")
+    .option("--image", "build only the image declared in [backend.image]")
+    .option("--template", "build only the templates declared in [backend.template]")
+    .option("--no-push", "build the image without pushing it to its registry")
+    .action(async (commandOptions: { image?: boolean; template?: boolean; push?: boolean }) => {
+      if (commandOptions.image && commandOptions.template) {
+        throw new YuzhicaiError("--image and --template select one target each", 2, "Pass at most one of them.");
       }
-      output.data(await current.core.buildTemplate(commandOptions.backend));
+      const current = await getRuntime(program.opts());
+      output.data(await current.core.build({
+        ...(commandOptions.image ? { image: true } : {}),
+        ...(commandOptions.template ? { template: true } : {}),
+        ...(commandOptions.push === false ? { push: false } : {}),
+      }, stderr));
     });
 
   program.command("prepare [project]")
+    .description("build a snapshot with the project's snapshot-phase access")
     .option("--all", "prepare every enabled project")
     .option("--clean", "rebuild from the base template")
-    .option("--backend <backend>", "backend ID")
     .option("--concurrency <number>", "global prepare concurrency", (value) => Number(value))
-    .action(async (project: string | undefined, commandOptions: { all?: boolean; clean?: boolean; backend?: string; concurrency?: number }) => {
+    .action(async (project: string | undefined, commandOptions: { all?: boolean; clean?: boolean; concurrency?: number }) => {
       const current = await getRuntime(program.opts());
+      const prepareOptions = { ...(commandOptions.clean === undefined ? {} : { clean: commandOptions.clean }) };
       if (commandOptions.all) {
         output.info("preparing all enabled projects");
         output.data(await current.core.prepareAll({
-          ...(commandOptions.clean === undefined ? {} : { clean: commandOptions.clean }),
+          ...prepareOptions,
           ...(commandOptions.concurrency ? { concurrency: commandOptions.concurrency } : {}),
         }));
       } else {
         if (!project) throw new YuzhicaiError("Project is required unless --all is used", 2);
         output.info(`preparing ${project}`);
-        output.data(await current.core.prepare(project, {
-          ...(commandOptions.backend ? { backend: commandOptions.backend } : {}),
-          ...(commandOptions.clean === undefined ? {} : { clean: commandOptions.clean }),
-        }));
+        output.data(await current.core.prepare(project, prepareOptions));
       }
     });
 
-  program.command("snapshots <project>")
-    .option("--backend <backend>", "backend ID")
-    .action(async (project: string, commandOptions: { backend?: string }) => {
-      const current = await getRuntime(program.opts());
-      output.data(current.core.listSnapshots(project, commandOptions.backend ? { backend: commandOptions.backend } : {}));
-    });
+  program.command("snapshots <project>").description("list a project's snapshots").action(async (project: string) => {
+    const current = await getRuntime(program.opts());
+    output.data(current.core.listSnapshots(project));
+  });
 
-  program.command("resolve <project>")
-    .option("--backend <backend>", "backend ID")
-    .action(async (project: string, commandOptions: { backend?: string }) => {
-      const current = await getRuntime(program.opts());
-      output.info(`resolving ${project}`);
-      output.data(current.core.resolve(project, commandOptions.backend ? { backend: commandOptions.backend } : {}));
-    });
+  program.command("resolve <project>").description("print the latest ready snapshot descriptor").action(async (project: string) => {
+    const current = await getRuntime(program.opts());
+    output.info(`resolving ${project}`);
+    output.data(current.core.resolve(project));
+  });
 
   for (const [name, description] of [["pin", "protect a snapshot from GC"], ["unpin", "remove snapshot GC protection"]] as const) {
     program.command(`${name} <snapshot-id>`).description(description).action(async (snapshotId: string) => {
@@ -163,6 +166,7 @@ export async function runCli(
   }
 
   program.command("gc")
+    .description("delete snapshots beyond retention, expired or orphaned")
     .option("--dry-run", "report candidates without deleting")
     .option("--retention <number>", "successful snapshots to retain", (value) => Number(value))
     .action(async (commandOptions: { dryRun?: boolean; retention?: number }) => {
@@ -176,18 +180,16 @@ export async function runCli(
   program.command("run <project> [command...]")
     .description("run a foreground command, or deliver a detached sandbox when supported")
     .option("--ref <ref>", "branch, tag or commit")
-    .option("--backend <backend>", "backend ID")
-    .option("--network <profile>", "network profile")
+    .option("--network <profile>", "host rules for the restored sandbox, replacing the project's profile")
     .option("--fail-if-missing", "do not prepare a missing snapshot")
     .option("--no-pty", "run without a pseudo-terminal")
     .option("--detach", "deliver a sandbox that survives this process")
-    .addHelpText("after", "\nExamples:\n  yzc run kt-mixer -- bash\n  yzc run kt-mixer --ref feature/foo -- ./gradlew check\n  yzc run kt-mixer --detach --json")
-    .action(async (project: string, argv: string[], commandOptions: { ref?: string; backend?: string; network?: string; failIfMissing?: boolean; detach?: boolean; pty?: boolean }) => {
+    .addHelpText("after", "\nExamples:\n  yzc run kt-mixer -- ./gradlew check\n  yzc run kt-mixer --ref feature/foo -- pi\n  yzc run kt-mixer --no-pty -- bash\n  yzc run kt-mixer --detach --json")
+    .action(async (project: string, argv: string[], commandOptions: { ref?: string; network?: string; failIfMissing?: boolean; detach?: boolean; pty?: boolean }) => {
       const current = await getRuntime(program.opts());
       const launchOptions = {
         project,
         ...(commandOptions.ref ? { ref: commandOptions.ref } : {}),
-        ...(commandOptions.backend ? { backend: commandOptions.backend } : {}),
         ...(commandOptions.network ? { network: commandOptions.network } : {}),
         ifMissing: commandOptions.failIfMissing ? "fail" as const : "prepare" as const,
       };
@@ -214,32 +216,33 @@ export async function runCli(
       exitCode = result.exitCode;
     });
 
-  program.command("backends").action(async () => {
+  program.command("backend").description("show the configured backend and its capabilities").action(async () => {
     const current = await getRuntime(program.opts());
-    const registry = new BackendRegistry(current.config, current.paths.snapshotsDir, current.db);
-    output.data(Object.entries(current.config.backends).map(([id, spec]) => ({
-      id, ...spec, capabilities: registry.get(id).capabilities(),
-    })));
+    const spec = current.config.backend;
+    if (!spec) throw new YuzhicaiError("No [backend] is configured", 2, "Declare [backend] in config.toml.");
+    const registry = new BackendRegistry(() => current.config, current.db, current.env);
+    output.data({ ...spec, capabilities: registry.get(spec.provider).capabilities() });
   });
 
-  program.command("jobs").action(async () => {
+  program.command("jobs").description("list jobs").action(async () => {
     const current = await getRuntime(program.opts());
     output.data(listJobs(current.db));
   });
 
-  program.command("logs <job-id>").action(async (jobId: string) => {
+  program.command("logs <job-id>").description("print a redacted job log").action(async (jobId: string) => {
     const current = await getRuntime(program.opts());
     const log = await readFile(`${current.paths.jobsDir}/${jobId}.log`, "utf8");
     output.data({ jobId, log }, log);
   });
 
-  program.command("doctor").action(async () => {
+  program.command("doctor").description("check configuration, backend capabilities and secret references").action(async () => {
     const current = await getRuntime(program.opts());
-    const registry = new BackendRegistry(current.config, current.paths.snapshotsDir, current.db);
+    const registry = new BackendRegistry(() => current.config, current.db, current.env);
     const checks = await runDoctor({
       config: current.config,
       db: current.db,
       backend: (id) => registry.get(id),
+      ...(current.env ? { env: current.env } : {}),
     });
     output.data(checks);
     if (checks.some((check) => check.status === "fail")) {
@@ -261,7 +264,10 @@ export async function runCli(
       return error.exitCode;
     }
     if (error instanceof ZodError) {
-      output.error("Invalid configuration", "Fix the reported TOML fields and retry.");
+      const fields = error.issues
+        .map((issue) => (issue.path.length ? `${issue.path.join(".")}: ${issue.message}` : issue.message))
+        .join("; ");
+      output.error(`Invalid configuration: ${fields}`, "Fix the reported TOML fields and retry.");
       return 2;
     }
     output.error(error instanceof Error ? error.message : String(error), "Inspect the command and configuration, then retry.");

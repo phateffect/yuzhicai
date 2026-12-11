@@ -8,6 +8,7 @@ import type {
   SavedSnapshot,
   SnapshotRef,
 } from "../../src/backends/types.js";
+import type { ResolvedNetworkProfile } from "../../src/network/profiles.js";
 
 export class FakeBackend implements Backend {
   readonly operations: string[] = [];
@@ -15,6 +16,8 @@ export class FakeBackend implements Backend {
   readonly destroyed: string[] = [];
   readonly deletedSnapshots: string[] = [];
   readonly snapshotNames: Array<string | undefined> = [];
+  /** Each network applied to a live sandbox, in order. */
+  readonly appliedNetworks: ResolvedNetworkProfile[] = [];
   execHandler: (command: Command) => ExecResult | Promise<ExecResult> = (command) => ({
     exitCode: 0,
     stdout: command.argv.includes("rev-parse") ? "a82f9c1\n" : "",
@@ -36,7 +39,6 @@ export class FakeBackend implements Backend {
       detachedSandbox: true,
       pty: true,
       snapshotExternalAccess: true,
-      snapshotTerminatesSource: false,
     };
   }
 
@@ -50,6 +52,11 @@ export class FakeBackend implements Backend {
     return { id: `vm-${this.#nextId++}` };
   }
 
+  async applyNetwork(_sandbox: SandboxRef, network: ResolvedNetworkProfile): Promise<void> {
+    this.operations.push("apply-network");
+    this.appliedNetworks.push(network);
+  }
+
   async exec(_sandbox: SandboxRef, command: Command): Promise<ExecResult> {
     this.commands.push(command);
     const result = await this.execHandler(command);
@@ -57,12 +64,6 @@ export class FakeBackend implements Backend {
     if (command.stderr && result.stderr) command.stderr.write(result.stderr);
     return result;
   }
-
-  native(sandbox: SandboxRef): unknown {
-    return { id: sandbox.id };
-  }
-
-  pendingSnapshotRef?: (id: string) => string;
 
   async snapshot(sandbox: SandboxRef, id: string, name?: string): Promise<SavedSnapshot> {
     this.operations.push(`snapshot:${sandbox.id}`);
@@ -78,5 +79,4 @@ export class FakeBackend implements Backend {
   async deleteSnapshot(snapshot: SnapshotRef): Promise<void> {
     this.deletedSnapshots.push(snapshot.ref);
   }
-
 }

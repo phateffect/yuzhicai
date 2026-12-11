@@ -1,8 +1,7 @@
 import type { Backend } from "../backends/types.js";
-import type { Config } from "../config/schema.js";
+import { authorizationSecretReference, type Config } from "../config/schema.js";
 import type { AppDatabase } from "../db/database.js";
 import { listAllSnapshots } from "../db/snapshots.js";
-import { authorizationSecretReference, networkSecretReferences } from "../network/profiles.js";
 import { resolveSecret, safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 
 export interface DoctorCheck {
@@ -25,50 +24,59 @@ export async function runDoctor(options: {
     message: `Node.js ${process.versions.node}; Node.js 24 is required`,
   });
 
-  for (const [id, spec] of Object.entries(options.config.backends)) {
-    try {
-      const backend = options.backend(id);
-      const capabilities = backend.capabilities();
-      const required = [
-        capabilities.nativeSnapshot,
-        capabilities.snapshotDeletion,
-        ...(spec.driver === "gondolin" ? [capabilities.nativeHttpEgressHeaderReplacement, capabilities.hostNetworkPolicy] : []),
-      ];
-      checks.push({
-        name: `backend.${id}.capabilities`,
-        status: required.every(Boolean) ? "pass" : "fail",
-        message: required.every(Boolean) ? `${spec.driver}/${spec.driver === "gondolin" ? spec.vmm : spec.provider} declares the required snapshot operations` : "Required backend capability is missing",
-      });
-      if (backend.doctor) checks.push(...await backend.doctor());
-      if (capabilities.detachedSandbox !== true || capabilities.sandboxLifetimeIndependentOfClient !== true) {
-        checks.push({
-          name: `backend.${id}.detached-sandbox`,
-          status: "warn",
-          message: backend.native
-            ? "Detached run is unavailable; foreground run and in-process launch remain supported"
-            : "Detached run is unavailable; use foreground run",
-        });
-      }
-    } catch (error) {
-      checks.push({ name: `backend.${id}`, status: "fail", message: safeErrorMessage(error) });
-    }
-  }
-
-  function checkSecret(name: string, reference: string) {
+  function checkSecret(name: string, reference: string, status: "pass" | "warn" | "fail" = "fail") {
     try {
       resolveSecret(reference, options.env);
       checks.push({ name, status: "pass", message: `${reference} is resolvable` });
     } catch (error) {
-      checks.push({ name, status: "fail", message: safeErrorMessage(error) });
+      checks.push({ name, status, message: safeErrorMessage(error) });
     }
   }
 
-  for (const [profileName, profile] of Object.entries(options.config["network-profiles"])) {
-    for (const { host, header, reference } of networkSecretReferences(profile)) {
-      checkSecret(`network.${profileName}.${host}.${header}`, reference);
+  const spec = options.config.backend;
+  if (!spec) {
+    checks.push({ name: "backend", status: "fail", message: "No [backend] is configured in config.toml" });
+  } else {
+    // Credentials only reach a sandbox through header injection, so it is required once a project selects any.
+    const authenticated = Object.values(options.config.projects).some(
+      (project) => project.snapshot.authorizations.length > 0 || project.runtime.authorizations.length > 0,
+    );
+    try {
+      const backend = options.backend(spec.provider);
+      const capabilities = backend.capabilities();
+      const required = [
+        capabilities.nativeSnapshot,
+        capabilities.snapshotDeletion,
+        ...(authenticated ? [capabilities.nativeHttpEgressHeaderReplacement] : []),
+      ];
+      const ready = required.every(Boolean);
+      checks.push({
+        name: "backend.capabilities",
+        status: ready ? "pass" : "fail",
+        message: ready
+          ? `e2b/${spec.region} declares the required snapshot operations${authenticated ? " and credential injection" : ""}`
+          : "Required backend capability is missing. Credential injection needs an Agent Sandbox endpoint.",
+      });
+      if (backend.doctor) checks.push(...await backend.doctor());
+      if (capabilities.detachedSandbox !== true || capabilities.sandboxLifetimeIndependentOfClient !== true) {
+        checks.push({
+          name: "backend.detached-sandbox",
+          status: "warn",
+          message: "Detached run is unavailable; use foreground run",
+        });
+      }
+    } catch (error) {
+      checks.push({ name: "backend", status: "fail", message: safeErrorMessage(error) });
     }
+    checkSecret("backend.apiKey", spec.apiKey);
+    if (spec.aliyunAccessKeyId.startsWith("env:")) checkSecret("backend.aliyunAccessKeyId", spec.aliyunAccessKeyId);
+    // Template management needs the RAM pair: cold prepare builds a declared template, and an existing ID does not.
+    const templates = typeof spec.template === "object" ? "fail" as const : "warn" as const;
+    checkSecret("backend.aliyunAccessKeySecret", spec.aliyunAccessKeySecret, templates);
+    if (spec.imageRegistry?.auth) checkSecret("backend.imageRegistry.password", spec.imageRegistry.auth.password);
   }
-  for (const [id, authorization] of Object.entries(options.config.authorization)) {
+
+  for (const [id, authorization] of Object.entries(options.config.authorizations)) {
     checkSecret(`authorization.${id}`, authorizationSecretReference(authorization));
   }
 

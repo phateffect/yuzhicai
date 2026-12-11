@@ -1,7 +1,7 @@
 {
   "name": "yuzhicai",
   "version": "0.1.0",
-  "description": "A mise-native, multi-backend development environment snapshot manager",
+  "description": "A mise-native development environment snapshot manager",
   "type": "module",
   "private": true,
   "packageManager": "pnpm@12.26.0",
@@ -26,7 +26,6 @@
   "dependencies": {
     "@alicloud/openapi-core": "1.0.10",
     "@alicloud/sandbox20260820": "1.6.0",
-    "@earendil-works/gondolin": "0.14.0",
     "better-sqlite3": "13.2.0",
     "commander": "15.1.0",
     "drizzle-orm": "0.45.4",

@@ -19,7 +19,15 @@ describe.skipIf(process.env.YZC_RUN_ALIYUN_CONTRACT !== "1")("real Aliyun E2B Do
     const primaryImage = process.env.YZC_DOCKER_IMAGE ?? "alpine:3.22";
     const fallbackImage = process.env.YZC_DOCKER_FALLBACK_IMAGE?.trim();
     const driver = new AliyunE2BDriver({
-      driver: "e2b", provider: "aliyun", template, concurrency: 1, apiKey: "env:E2B_API_KEY", timeoutMs: 300_000,
+      provider: "aliyun",
+      region: process.env.YZC_ALIYUN_REGION ?? "cn-beijing",
+      teamId: process.env.YZC_ALIYUN_TEAM_ID ?? "unspecified",
+      apiKey: "env:E2B_API_KEY",
+      aliyunAccessKeyId: "env:ALIBABA_CLOUD_ACCESS_KEY_ID",
+      aliyunAccessKeySecret: "env:ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+      concurrency: 1,
+      timeoutMs: 300_000,
+      template,
     });
     const options = { network: { denied: [], headers: {}, paths: {} } };
     let sandbox: SandboxRef | undefined;

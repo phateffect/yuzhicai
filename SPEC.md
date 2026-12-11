@@ -31,8 +31,8 @@ Shogun 可以是 yuzhicai 的消费者，但不是 yuzhicai 的设计前提。
 ## 2. 核心设计原则
 
 1. **Mise-native**：通过 mise 统一项目工具链及环境准备协议。
-2. **Snapshot-native**：使用 Backend 原生 Snapshot / Checkpoint，不自行实现快照存储。
-3. **Multi-backend**：支持多个 Sandbox Provider。
+2. **Snapshot-native**：使用 Backend 原生 Snapshot，不自行实现快照存储。
+3. **Multi-backend**：所有 Provider 共用一个内部 Backend 契约，可依次接入多个 Sandbox Provider；每份配置使用一个 Provider。
 4. **Project-centric**：以项目为单位管理预热环境。
 5. **Credential-less guest**：真实认证凭证不进入 Sandbox。
 6. **Read-only authentication**：所有外部资源认证凭证必须为只读权限。
@@ -84,7 +84,7 @@ yuzhicai 不负责：
 | Scheduler | croner（Server 模式） |
 | Logging | pino |
 | Testing | Vitest |
-| Sandbox SDK | Gondolin SDK / E2B SDK |
+| Sandbox SDK | E2B SDK |
 
 技术选型原则：
 
@@ -114,19 +114,16 @@ yuzhicai 不负责：
                        │
               Network Profile
                        │
-               Backend Drivers
+                Backend Driver
                        │
-       ┌───────────────┼───────────────┐
-       │               │               │
-    Gondolin        Aliyun         Volcengine
-                    Sandbox         Sandbox
+                Aliyun Sandbox
 ```
 
 CLI、SDK 和 HTTP API 共用 Core。
 
 SQLite 保存项目、任务和快照元数据，不保存 Snapshot 文件本身。
 
-实际环境、快照和虚拟化能力由 Backend 管理。
+实际环境和快照能力由 Backend 管理。
 
 ---
 
@@ -153,17 +150,11 @@ SQLite 保存项目、任务和快照元数据，不保存 Snapshot 文件本身
 
 描述具体的 Sandbox Provider 实例及连接配置。
 
-例如：
+一份配置只有一个 Backend，由 `[backend].provider` 选择，例如：
 
-- local-gondolin
-- remote-gondolin
-- aliyun-beijing
-- aliyun-shanghai
-- volcengine
+- `aliyun`：阿里云 Agent Sandbox。
 
-Backend 是配置实例，不等于 Driver。
-
-多个 Backend 可以使用同一个 Driver。
+Backend 是配置实例，不等于 Driver。Snapshot 以 provider 名称归属 Backend。使用另一个 Team、地域或 Provider 时，使用独立的配置目录和状态目录。
 
 ### 6.3 Template
 
@@ -171,17 +162,15 @@ Backend 原生基础环境。
 
 例如：
 
-- Gondolin Guest Image。
-- E2B Template。
-- 云厂商 Environment。
+- E2B Template，例如阿里云 Agent Sandbox 模板。
 
-yuzhicai 引用 Template，不负责构建或发布 Template。
+yuzhicai 引用已有 Template，也可以按 `[backend.template]` 声明构建并版本化托管 Template。
 
 ### 6.4 Network Profile
 
 声明 Sandbox 可以访问的网络资源，以及由 Backend 出站代理注入的 HTTP Header。
 
-Network Profile 与 Snapshot 独立管理。项目可以独立引用命名认证。项目和默认配置都未设置 Network Profile 时，后端采用默认网络策略。
+Network Profile 与 Snapshot 独立管理，只声明主机规则，不声明凭证。凭证在 `authorizations.toml` 中定义为命名认证，由项目的 snapshot 与 runtime 阶段分别选用。项目和默认配置都未设置 Network Profile 时，后端采用默认网络策略。
 
 ### 6.5 Snapshot
 
@@ -211,23 +200,18 @@ Project × Backend
 
 ### 7.1 支持范围
 
+当前支持：
+
+| Backend | 配置 |
+|---|---|
+| 阿里云 Agent Sandbox | `provider = "aliyun"`（E2B SDK + Aliyun adapter） |
+
 计划支持：
 
-| Backend | Driver |
+| Backend | 配置 |
 |---|---|
-| Gondolin | gondolin |
-| 阿里云 Sandbox | e2b / aliyun adapter |
-| 火山云 Sandbox | e2b / volcengine adapter |
-| 原生 E2B | e2b（可选） |
-
-Gondolin Driver 支持以下 VMM 矩阵：
-
-| VMM | 支持策略 |
-|---|---|
-| krun | 优先使用；主机和镜像支持时显式选择 |
-| qemu | 正式支持的回退路径；krun 不可用时可显式选择 |
-
-`vmm` 配置必须明确，禁止在失败时静默切换 VMM。两种 VMM 分别执行能力验证和契约测试；任一 VMM 未通过验证时，只标记该路径未验证，不影响另一路径的独立验收。
+| 火山云 Sandbox | `provider = "volcengine"`（e2b / volcengine adapter） |
+| 原生 E2B | `provider = "e2b"`（可选） |
 
 尽可能复用 E2B SDK，但不能假设所有 E2B-compatible Provider 的能力及生命周期语义完全一致。
 
@@ -248,6 +232,12 @@ interface Backend {
     snapshot: SnapshotRef,
     options: SandboxOptions,
   ): Promise<SandboxRef>;
+
+  /** 替换运行中 Sandbox 的出站主机规则与凭证。 */
+  applyNetwork(
+    sandbox: SandboxRef,
+    network: ResolvedNetworkProfile,
+  ): Promise<void>;
 
   exec(
     sandbox: SandboxRef,
@@ -292,16 +282,16 @@ interface Backend {
 - Detached Sandbox support。
 - PTY support。
 - Snapshot accessibility by external clients。
-- Snapshot operation terminates source sandbox。
+- 在运行中的 Sandbox 上替换出站规则与凭证。
 
-Sandbox 生命周期分为两类：
+Sandbox 交付分为两类：
 
-- **Embedded**：Sandbox 生命周期与宿主进程绑定，宿主必须持有并显式清理环境。
+- **Foreground**：宿主进程持有 Sandbox 直到命令结束，然后销毁它。
 - **Detached**：Sandbox 由 Provider 独立管理，创建进程退出后仍可被外部消费者访问和管理。
 
 不要为了统一接口而隐藏重要的 Provider 差异。不得为了模拟 Detached 生命周期引入 Daemon、Background VM Supervisor、Sandbox Gateway、Remote Execution Server、Process Proxy 或自建网络代理。
 
-不满足必要能力时，明确返回 unsupported capability 错误。Embedded Backend 可以支持前台运行和进程内消费，但必须拒绝 Detached Run。
+不满足必要能力时，明确返回 unsupported capability 错误。未证明独立生命周期、外部访问和持久认证的 Backend 必须拒绝 Detached Run。
 
 ### 7.4 Backend Contract Tests
 
@@ -349,7 +339,7 @@ Base Template 不应包含：
 - 云平台凭证。
 - LLM API Key。
 
-Template 由用户自行管理。
+Template 由用户自行管理，或由 `yzc build` 从 `[backend.image]` 构建并推送的镜像创建。
 
 yuzhicai 记录 Template Reference 及可获得的版本标识。
 
@@ -397,9 +387,11 @@ mise run prepare
 
 yuzhicai 不理解这些操作的内部语义。
 
-`[defaults.env]` 为所有项目的预热和运行声明公共非机密环境变量。`[authorization.<name>.env]` 为选用该命名认证的项目声明关联变量；Network Profile 的内联认证不支持 `env`。`[projects.<id>.env]` 声明项目变量。这些表可以配置 Git 和 mise，只接受非机密字面量，拒绝 `env:` 密钥引用。
+项目在 `runtime.toml` 中有两个阶段：`[projects.<id>.snapshot]` 用于预热，`[projects.<id>.runtime]` 是交付给用户的 Sandbox 所保留的访问，用于 run 和 detach。每个阶段通过 `authorizations` 选用命名认证，并可用 `envs` 追加变量。`[defaults.env]` 为所有项目的两个阶段声明公共非机密环境变量，`[authorizations.<name>.env]` 为选用该认证的阶段声明关联变量。这些表可以配置 Git 和 mise，只接受非机密字面量，拒绝 `env:` 密钥引用。
 
-环境按 `defaults.env`、项目 `authorizations` 顺序排列的 `authorization.env`、`project.env` 依次合并，后者覆盖前者。`NO_PROXY` 和 `no_proxy` 在合并后统一使用回环地址、用户配置与生效的 Header 注入主机的并集。同一有效环境用于 prepare、run、launch 和 detach 的 Sandbox 创建或恢复（Provider 支持时）、命令执行和 shell 初始化。`yzc run` 通过 `mise exec` 启动命令。预热将有效非机密环境与 mise 初始化写入快照中的用户 shell 配置。真实凭证由后端出站代理注入。
+环境按 `defaults.env`、阶段 `authorizations` 顺序排列的 `authorizations.<name>.env`、阶段 `envs` 依次合并，后者覆盖前者。`NO_PROXY` 和 `no_proxy` 在每个阶段合并后统一使用回环地址、用户配置与该阶段生效的 Header 注入主机的并集。同一有效环境用于该阶段的 Sandbox 创建或恢复（Provider 支持时）、命令执行和 shell 初始化。`yzc run` 通过 `mise exec` 启动命令。预热将 snapshot 阶段的有效非机密环境与 mise 初始化写入快照中的用户 shell 配置。真实凭证由后端出站代理注入。
+
+恢复的 Sandbox 先以 snapshot 阶段的访问刷新 Git 和 mise，然后在交付前清除全部凭证，只注入 runtime 阶段选中的认证。
 
 `[defaults].hosts` 为所有项目声明静态域名映射，格式为 `hosts = { "192.168.1.11" = ["bju", "bju-ext-001"] }`。键必须是 IPv4 或 IPv6 地址，值是非空的精确 hostname 数组。Clean 和 Incremental Prepare 必须在 Git clone/fetch 前将映射写入 Sandbox 的 `/etc/hosts`，每个地址及其 hostname 占一行。目录可写时直接更新，否则使用非交互 `sudo -n`；权限不足会在 Git 前使 Prepare 失败。Yuzhicai 使用带起止标记的受管块幂等替换旧映射，保留非受管内容；配置移除后，下次 Prepare 清理该受管块。写入失败会使 Prepare 失败且不得发布 Snapshot。Resolve 和 Run 不单独刷新 hosts，而是使用 Snapshot 中保存的文件。
 
@@ -421,13 +413,11 @@ prepare 必须：
 - 尽可能使用锁定版本。
 - 将必要状态保存到 Snapshot 可捕获的文件系统。
 
-对于 Gondolin，必须特别检查 tmpfs、挂载目录及其他不会被 Checkpoint 捕获的路径。
-
 ### 9.4 Trust Model
 
 mise 配置和 prepare task 都是可执行代码。
 
-只有受信任、经过授权的项目才能使用包含私有资源访问权限的 Network Profile。
+只有受信任、经过授权的项目（`trusted = true`）才能选用命名认证。
 
 yuzhicai 可以在明确授权的项目上执行 mise trust，但不能无条件信任所有项目。
 
@@ -493,7 +483,7 @@ yuzhicai 不支持配置写入型凭证作为预期使用方式。
 
 Read-only 是强制接入协议，而不是 yuzhicai 能够独立保证的上游授权属性。
 
-### 10.4 Unified Network Profile
+### 10.4 Unified Authorizations
 
 不区分：
 
@@ -502,22 +492,26 @@ Read-only 是强制接入协议，而不是 yuzhicai 能够独立保证的上游
 - Runtime Credentials。
 - Package Manager Credentials。
 
-命名认证与选中的 Network Profile 合并后，由同一出站代理执行。
+命名认证在 `authorizations.toml` 中统一定义，与项目阶段选中的 Network Profile 合并后，由同一出站代理执行。
 
 例如：
 
 ```toml
-[network-profiles.company.headers."git.example.com"]
-Authorization = "env:GIT_READONLY_AUTH"
+[authorizations.gitlab]
+host = "git.example.com"
+type = "gitlab"
+args = { token = "env:GITLAB_PAT" }
 
-[network-profiles.company.headers."nexus.example.com"]
-Authorization = "env:NEXUS_READONLY_AUTH"
+[authorizations.nexus]
+host = "nexus.example.com"
+type = "basic_auth"
+args = { userName = "reader", password = "env:NEXUS_PASSWORD" }
+availableInRuntime = true
 
-[network-profiles.company.headers."npm.example.com"]
-Authorization = "env:NPM_READONLY_AUTH"
-
-[network-profiles.company.headers."pypi.example.com"]
-Authorization = "env:PYPI_READONLY_AUTH"
+[authorizations.pypi]
+host = "pypi.example.com"
+type = "header"
+args = { header = "Authorization", value = "env:PYPI_READONLY_AUTH" }
 ```
 
 Header 值可以是：
@@ -526,24 +520,25 @@ Header 值可以是：
 - Bearer Token。
 - 自定义认证 Header。
 
-`headers` 从环境变量读取完整的 Header 值。控制面也可以生成常见的认证 Header。
+`header` 类型的 `value` 从环境变量读取完整的 Header 值。控制面也可以根据 `gitlab`、`github` 和 `basic_auth` 生成常见的认证 Header。
 
 ```toml
-[authorization.gitlab]
-host = "git.example.com"
-type = "gitlab"
-args = ["env:GITLAB_PAT"]
-
-[authorization.gitlab.env]
-GIT_TERMINAL_PROMPT = "0"
-
 [projects.kt-mixer]
 repository = "https://git.example.com/team/kt-mixer.git"
-authorizations = ["gitlab"]
 trusted = true
+
+[projects.kt-mixer.snapshot]
+authorizations = ["gitlab", "nexus"]
+
+[projects.kt-mixer.runtime]
+authorizations = ["nexus"]
 ```
 
-`gitlab` 和 `github` 接受一个 Token 引用，用于 Git HTTPS 认证。`basic_auth` 接受用户名和密码引用。`header` 接受任意合法 Header 名称及其完整值的引用。多个项目可以引用同一个命名认证。命名认证可选的 `env` 只应用于引用它的项目，内联认证不能声明 `env`。选用 Network Profile 时，合并且校验该 Profile 的内联认证、原始 Header 和项目的引用。内联规则或项目引用与同一主机的已有 Header 冲突时拒绝配置，Header 名称比较忽略大小写。运行时指定的 Network Profile 仍与项目的认证引用合并。
+`gitlab` 和 `github` 接受一个 Token 引用，用于 Git HTTPS 认证。`basic_auth` 接受用户名字面量和密码引用。多个项目可以引用同一个命名认证。命名认证可选的 `env` 只应用于选用它的阶段。
+
+`availableInRuntime` 默认为 `false`：认证默认只能在预热（snapshot 阶段）使用，设为 `true` 后项目才能在 runtime 阶段选用。
+
+Network Profile 只声明主机规则（`allowed`、`denied`、`paths`），不能声明凭证或 `env`。创建或恢复 Sandbox 时，合并该阶段选中的认证与 Network Profile 的主机规则；同一主机上重复的 Header 拒绝配置，Header 名称比较忽略大小写。任何选用认证的阶段都要求项目显式信任 `trusted = true`，运行时的 Network Profile 覆盖不改变这一要求。
 
 ### 10.5 Secret Resolution
 
@@ -577,10 +572,9 @@ sops exec-env secrets.enc.yaml \
 Network Profile 可以包含：
 
 - Exact host matching。
-- Header replacement rules。
 - Allowed destinations。
 - Denied destinations。
-- `allowedInternal`：Gondolin 用它显式放行解析到内网地址的精确 host，默认阻断内网地址。阿里云托管 VPC 模板可使用空 Profile，由 VPC 和模板管控出网。
+- 阿里云托管 VPC 模板可使用空 Profile，由 VPC、路由和安全组管控出网。
 - Path restrictions（Backend 支持时）。
 
 默认不使用宽泛的域名通配符。
@@ -595,7 +589,7 @@ Network Profile 可以包含：
 
 预热阶段与运行阶段使用相同的认证机制。
 
-用户可以决定运行环境使用哪个 Network Profile。
+用户通过项目的 runtime 阶段决定运行环境使用哪些认证和主机规则。
 
 例如，用户可以授权 Sandbox：
 
@@ -618,7 +612,7 @@ Snapshot 不应包含真实认证凭证或持久化认证策略。
 
 每次创建或恢复 Sandbox 时：
 
-1. 重新解析 Network Profile。
+1. 重新解析该阶段选中的认证与 Network Profile。
 2. 应用当前认证策略。
 3. 确认旧策略不会被继承。
 4. 在策略成功应用后才允许执行项目代码。
@@ -631,12 +625,13 @@ Snapshot 不应包含真实认证凭证或持久化认证策略。
 
 ## 11. Configuration
 
-建议使用 TOML。
-
-默认配置位置：
+使用 TOML。一份配置是同一目录下的三个文件：
 
 ```text
-~/.config/yuzhicai/config.toml
+~/.config/yuzhicai/
+├── config.toml          # Backend、镜像与 Template 构建、预热行为、主机规则
+├── authorizations.toml  # 命名认证（凭证引用）
+└── runtime.toml         # 项目及各阶段的访问选择
 ```
 
 默认状态目录：
@@ -645,72 +640,48 @@ Snapshot 不应包含真实认证凭证或持久化认证策略。
 ~/.local/share/yuzhicai/
 ```
 
-支持 XDG Base Directory 规范及显式路径覆盖。
+支持 XDG Base Directory 规范及显式路径覆盖。`--config` 指向 `config.toml`，另外两个文件从同一目录读取，可以缺省。
 
 ### 11.1 Example
 
+`config.toml`：
+
 ```toml
+[backend]
+provider = "aliyun"
+region = "cn-beijing"
+teamId = "team-id"
+apiKey = "env:E2B_API_KEY"
+aliyunAccessKeyId = "env:ALIBABA_CLOUD_ACCESS_KEY_ID"
+aliyunAccessKeySecret = "env:ALIBABA_CLOUD_ACCESS_KEY_SECRET"
+concurrency = 10
+
+[backend.image]
+tag = "registry.example.com/team/yuzhicai:1.8.0"
+extraMiseTools = ["pi@latest"]
+
+[backend.imageRegistry.auth]
+username = "reader"
+password = "env:REGISTRY_PASSWORD"
+
+[backend.template]
+specs = ["2c8g", "1c2g"]
+diskGiB = 15
+
 [defaults]
-backend = "local"
-network = "company"
 retention = 3
 hosts = { "192.168.1.11" = ["bju", "bju-ext-001"] }
 
 [defaults.env]
 HTTPS_PROXY = "http://proxy.example.com:1080"
 
-[base-image]
-image = "yuzhicai-pi:local"
-baseImage = "fc-e2b-registry.cn-beijing.cr.aliyuncs.com/runtime/base:v0.0.52"
-miseDefaultTools = ["fd@latest", "rg@latest", "pi@latest"]
-
-[backends.local]
-driver = "gondolin"
-template = "coding-base"
-concurrency = 3
-
-[backends.aliyun]
-driver = "e2b"
-provider = "aliyun"
-template = "coding-base"
-concurrency = 10
-
-[backends.volcengine]
-driver = "e2b"
-provider = "volcengine"
-template = "coding-base"
-concurrency = 10
-
-[network-profiles.public]
-
-[network-profiles.company.headers."git.example.com"]
-Authorization = "env:GIT_READONLY_AUTH"
-
-[network-profiles.company.headers."nexus.example.com"]
-Authorization = "env:NEXUS_READONLY_AUTH"
-
-[network-profiles.company.headers."npm.example.com"]
-Authorization = "env:NPM_READONLY_AUTH"
-
-[network-profiles.company.headers."pypi.example.com"]
-Authorization = "env:PYPI_READONLY_AUTH"
-
-[projects.kt-mixer]
-repository = "https://git.example.com/team/kt-mixer.git"
-branch = "main"
-backends = ["aliyun"]
-
-[projects.stargate]
-repository = "https://git.example.com/team/stargate.git"
-branch = "main"
-backends = ["local", "aliyun"]
-
-[projects.goodies]
-repository = "https://git.example.com/team/goodies.git"
-network = "company"
+[network-profiles.company]
+allowed = ["git.example.com", "nexus.example.com"]
 ```
 
-以上 Provider 参数为配置结构示例，实际字段根据 SDK 确定。
+`authorizations.toml` 与 `runtime.toml` 见 10.4。
+
+以上字段为配置结构示例，实际字段根据 SDK 确定。
 
 ### 11.2 Source of Truth
 
@@ -718,7 +689,7 @@ TOML 是声明式项目及 Backend 配置的主要来源。
 
 SQLite 保存运行时状态。
 
-CLI 和 HTTP API 对项目配置的修改必须通过统一 Config Store，采用原子写入和并发控制。
+CLI 和 HTTP API 对项目配置的修改必须通过统一 Config Store，采用原子写入和并发控制，并且只写入内容发生变化的文件。
 
 避免 TOML 与 SQLite 同时保存两份可独立修改的项目配置。
 
@@ -749,7 +720,7 @@ Snapshot 不应包含：
 ```text
 Create from Template
         │
-Apply Network Profile
+Apply Snapshot-Phase Access
         │
 Configure Default Hosts
         │
@@ -779,7 +750,7 @@ Cleanup Temporary Sandbox
 ```text
 Restore Latest Snapshot
         │
-Apply Current Network Profile
+Apply Current Snapshot-Phase Access
         │
 Configure Default Hosts
         │
@@ -829,9 +800,9 @@ Snapshot 视为不可变制品。
 
 latest 是元数据指针，而不是可变 Snapshot。
 
-发布必须原子化。发布事务检查 Prepare 租约仍有效并属于当前任务。长时间 Provider 或 mise 操作期间续租。Snapshot Reference 和过期时间由 Backend 返回，Gondolin 负责本地 checkpoint 路径。
+发布必须原子化。发布事务检查 Prepare 租约仍有效并属于当前任务。长时间 Provider 或 mise 操作期间续租。Snapshot Reference 和过期时间由 Backend 返回。
 
-Prepare 创建的阿里云 Provider Snapshot 使用 `<project>-<snapshot-id>` 显示名称，例如 `kt-mixer-0d4f1f93-864e-428d-935d-b1f22f5b03ab`。项目前缀统一为小写字母、数字和连字符，完整名称最多 63 个字符。内部 UUID、Provider Reference 和恢复行为不变，已有 Snapshot 不改名；Gondolin checkpoint 文件仍使用内部 UUID。
+Prepare 创建的阿里云 Provider Snapshot 使用 `<project>-<snapshot-id>` 显示名称，例如 `kt-mixer-0d4f1f93-864e-428d-935d-b1f22f5b03ab`。项目前缀统一为小写字母、数字和连字符，完整名称最多 63 个字符。内部 UUID、Provider Reference 和恢复行为不变，已有 Snapshot 不改名。
 
 禁止：
 
@@ -909,24 +880,26 @@ Snapshot Descriptor 不包含真实凭证。
 所有支持环境恢复的 Backend 都可以提供前台命令执行：
 
 ```bash
-yzc run kt-mixer -- bash
 yzc run kt-mixer -- ./gradlew check
 yzc run kt-mixer --ref feature/foo -- pi
+yzc run kt-mixer --network public --no-pty -- sh
 ```
 
 流程：
 
 1. Resolve 最新有效 Snapshot。
-2. Restore 独立 Sandbox。
-3. 应用用户选择的 Network Profile。项目对最终生效的 Profile 的信任校验在解析凭证和首次预热之前完成。
-4. Git Fetch。
-5. Checkout 指定 branch、tag 或 commit。
-6. 执行 mise install。
-7. 执行 mise run prepare。
+2. 以 snapshot 阶段选中的认证与 Network Profile Restore 独立 Sandbox。两个阶段的信任与凭证引用在解析凭证和首次预热之前完成校验。
+3. Git Fetch，并更新到最新的默认分支；给出 `--ref` 时 Checkout 指定的 branch、tag 或 commit。
+4. 执行 mise install。
+5. 执行 mise run prepare。
+6. 清除 Sandbox 上的全部凭证，只注入 runtime 阶段选中的认证与 Network Profile。
+7. 以 runtime 阶段的环境初始化 Shell。
 8. 执行请求的 command。
 9. 保持宿主进程存活直到 command 完成。
 10. 销毁 Sandbox。
 11. 返回 command exit code。
+
+预热所需的访问（例如私有 Git 仓库）因此只存在于刷新过程，交付的 Sandbox 只保留 runtime 阶段的访问。
 
 如果没有可用 Snapshot，默认触发首次预热，或根据调用参数明确失败。初始化或命令执行被取消时，清理临时 Sandbox。
 
@@ -947,37 +920,9 @@ yzc run kt-mixer --detach --json
 - Network authentication 在创建进程退出后仍然有效。
 - 消费者可以管理 Sandbox 生命周期。
 
-成功后返回 Sandbox Descriptor，消费者使用原生 SDK 并承担后续生命周期责任。当前 Gondolin Driver 属于 Embedded 模型，必须返回明确的 `UnsupportedCapabilityError`，禁止静默降级或返回失效 Descriptor。
+成功后返回 Sandbox Descriptor，消费者使用原生 SDK 并承担后续生命周期责任。未证明这些能力的 Backend（当前包括阿里云）必须返回明确的 `UnsupportedCapabilityError`，禁止静默降级或返回失效 Descriptor。
 
 yuzhicai 可以提供显式 destroy 便利操作，但不得演变为通用 Sandbox Gateway。
-
-### 13.4 In-process SDK Consumption
-
-TypeScript 消费者可以在自身进程内启动并持有 Prepared Sandbox：
-
-```typescript
-interface EnvironmentHandle<TNative> {
-  descriptor: SandboxDescriptor;
-  native: TNative;
-  dispose(): Promise<void>;
-}
-
-const environment = await yuzhicai.launch({
-  project: "kt-mixer",
-  backend: "gondolin",
-  ref: "feature/foo",
-});
-
-try {
-  // 使用 Provider 原生 SDK。
-} finally {
-  await environment.dispose();
-}
-```
-
-`launch` 复用 Snapshot Restore、Network Profile、Secret Resolution、Checkout 和 Prepare 逻辑。调用者拥有返回的原生 Handle 及其生命周期，必须调用 `dispose()`。解析后的真实凭证不得通过 Handle 暴露。
-
-HTTP API 不暴露进程内 Handle。公共 API 不因此增加通用远程执行、文件操作或进程管理协议。
 
 ---
 
@@ -1000,10 +945,6 @@ interface Yuzhicai {
     project: string,
     options?: ResolveOptions,
   ): Promise<SnapshotDescriptor>;
-
-  launch<TNative>(
-    options: LaunchOptions,
-  ): Promise<EnvironmentHandle<TNative>>;
 
   run(
     options: RunOptions,
@@ -1059,16 +1000,24 @@ yzc ls
 yzc inspect kt-mixer
 ```
 
+`add` 把项目写入 `runtime.toml`。`--authorization` 与 `--runtime-authorization` 分别为 snapshot 和 runtime 阶段选用认证，`--trusted` 授予信任，`--network` 选择主机规则 Profile。
+
 ### 15.2 Prepare
 
-`yzc build --base-image` 根据 `[base-image]` 使用 Docker 或 Podman 构建本地基础镜像。配置包括输出 `image`、`baseImage`、可选的 `engine` 覆盖、`dockerfile`、`context`、`miseDefaultTools`，以及可选的 `proxy`、`noProxy`。单个 `proxy` 同时用于 HTTP 和 HTTPS。平台固定为 `linux/amd64`，无需声明。未配置 `engine` 时依次通过 `docker info`、`podman info` 探测首个可用引擎。proxy 不接受嵌入凭证。相对 Dockerfile 和 context 路径按当前工作目录解析。该命令不推送镜像，也不创建阿里云模板。
+```bash
+yzc build
+yzc build --image [--no-push]
+yzc build --template
+```
 
-`yzc build [--backend <id>]` 可显式构建并等待阿里云托管模板。`[backends.<id>.build].buildTimeoutMs` 控制等待构建租约和 Provider ready 的最长时间，默认 `1200000` 毫秒。
+`yzc build` 按 `[backend]` 生成可用的 Template。存在 `[backend.image]` 时，先用 Provider 内置的 Dockerfile（`images/<provider>/Dockerfile`，暂不支持指定）和 Docker 或 Podman 构建镜像，安装默认 mise 工具与 `extraMiseTools`，打上 `tag`，并在 `push = true`（默认）时推送到 `tag` 指向的仓库。随后为 `[backend.template]` 的每个 spec 构建一个新的 Template 版本并等待 ready；每个 spec 都使用 `image.tag`，因此跳过安装步骤。`--image` 只构建镜像，`--template` 只构建 Template，`--no-push` 不推送。推送和 Template 拉取私有仓库时使用 `[backend.imageRegistry.auth]`：密码在控制面解析后经标准输入传给引擎，只写入构建后即删除的临时凭据文件。
+
+未配置 `engine` 时依次通过 `docker info`、`podman info` 探测首个可用引擎。单个 `proxy` 同时用于 HTTP 和 HTTPS，不接受嵌入凭证。平台固定为 `linux/amd64`，无需声明。`buildTimeoutMs` 控制等待构建租约和 Provider ready 的最长时间，默认 `1200000` 毫秒。Template 管理使用 `aliyunAccessKeyId` 与 `aliyunAccessKeySecret` 引用的 RAM 凭证，缺少时在调用 OpenAPI 前拒绝。
 
 ```bash
 yzc prepare kt-mixer
 yzc prepare kt-mixer --clean
-yzc prepare kt-mixer --backend aliyun
+yzc prepare kt-mixer
 
 yzc prepare --all
 yzc prepare --all --concurrency 10
@@ -1079,7 +1028,7 @@ yzc prepare --all --concurrency 10
 ```bash
 yzc snapshots kt-mixer
 yzc resolve kt-mixer
-yzc resolve kt-mixer --backend aliyun --json
+yzc resolve kt-mixer --json
 
 yzc pin <snapshot-id>
 yzc unpin <snapshot-id>
@@ -1091,9 +1040,9 @@ yzc gc --dry-run
 ### 15.4 Run
 
 ```bash
-yzc run kt-mixer -- bash
+yzc run kt-mixer --no-pty -- bash
 yzc run kt-mixer --ref feature/foo -- ./gradlew check
-yzc run kt-mixer --backend aliyun --network public -- sh
+yzc run kt-mixer --network public --no-pty -- sh
 yzc run kt-mixer --detach --json
 ```
 
@@ -1102,7 +1051,7 @@ yzc run kt-mixer --detach --json
 ### 15.5 Diagnostics
 
 ```bash
-yzc backends
+yzc backend
 yzc jobs
 yzc logs <job-id>
 yzc doctor
@@ -1158,10 +1107,10 @@ Server 与 CLI 复用相同 Core。
 | POST | /projects/:id/run |
 | GET | /jobs/:id |
 | GET | /jobs/:id/logs |
-| GET | /backends |
+| GET | /backend |
 | POST | /gc |
 
-长时间操作使用异步 Job 模式，返回 202 Accepted 和 Job ID。`/projects/:id/run` 仅用于支持 Detached Sandbox 的 Backend；不得通过 HTTP 代理前台命令、进程内 Handle、stdin/stdout 或 PTY。
+长时间操作使用异步 Job 模式，返回 202 Accepted 和 Job ID。`/projects/:id/run` 仅用于支持 Detached Sandbox 的 Backend；不得通过 HTTP 代理前台命令、stdin/stdout 或 PTY。
 
 Server Mode 应提供：
 
@@ -1210,7 +1159,7 @@ Server Mode 应提供：
 
 项目之间允许并行预热。
 
-每个 Backend 独立配置并发上限。
+Backend 的并发上限由 `[backend].concurrency` 配置。
 
 同一 Project × Backend 同时只允许一个 Prepare Job。
 
@@ -1434,8 +1383,8 @@ yuzhicai/
 │   ├── templates/
 │   ├── backends/
 │   │   ├── types.ts
-│   │   ├── gondolin/
 │   │   └── e2b/
+│   ├── images/
 │   ├── network/
 │   │   ├── profiles.ts
 │   │   ├── secrets.ts
@@ -1467,7 +1416,7 @@ yuzhicai/
 
 ### P0 — Capability Validation
 
-在正式实现前，验证 Gondolin、阿里云及火山云的实际能力。
+在正式实现前，验证阿里云及后续 Provider 的实际能力。
 
 重点验证：
 
@@ -1486,14 +1435,14 @@ yuzhicai/
 
 不要根据 E2B-compatible 宣传直接推断所有 API 均可用。
 
-### P1 — Gondolin Core
+### P1 — Aliyun Core
 
 实现：
 
 - TypeScript 项目基础设施。
 - Config Store。
 - Backend abstraction。
-- Gondolin Driver。
+- Aliyun Driver（E2B SDK）。
 - Network Profile。
 - Secret Resolver。
 - Initial Prepare。
@@ -1524,12 +1473,10 @@ yuzhicai/
 
 ### P3 — Cloud Backends
 
-当前优先接入阿里云 E2B，使用 TOML 中的 `driver = "e2b"` 与 `provider = "aliyun"`，通过环境变量提供 API Key 和端点。覆盖第二代沙箱的 prepare、快照恢复、前台命令和 GC。快照需要 Team 开通权限。`backends.<id>.build` 可声明地域、Team、CPU、内存和可选 VPC。使用 `sizes` 列表时，显式 build 依次构建全部规格，prepare 默认使用第一项。`build.env` 仅在模板安装工具时生效，值为非机密字面量。`prebuilt = true` 可跳过全部安装 RUN 步骤并复用已预装工具的镜像；私有 OCI 仓库使用非机密用户名和环境变量密码引用，密码仅进入认证后的创建请求，不进入 fingerprint 或资源标签，VPC 内仓库复用模板网络。显式 build 创建新版本或等待同配置的在建版本。冷启动 prepare 优先复用匹配的模板，配置或 VPC 变化时按需构建。模板 OpenAPI 使用显式配置的 RAM 凭证环境变量。本地别名由资源规格生成，如 `2c8g`。阿里云模板名格式为 `yuzhi-<规格>-YYYYMMDD-<序号>`，日期使用 Asia/Shanghai，同地域、Team、规格和日期下序号从 1 开始递增；旧 `YYYY-MM-DD` 日期版本不参与复用或序号分配。新模板就绪后才更新 SQLite 中的模板 ID。托管 VPC 模板可使用空 Profile，由 VPC 路由、安全组和模板配置控制出网。配置了可选的主机规则时，create 和 restore 会应用这些规则。Agent Sandbox 端点默认将主机 Header 规则应用到 HTTPS 443 端口。若后端显式配置 headerInjection = "host"，规则匹配该主机的 HTTPS 443 和明文 HTTP 80。保存快照前清除注入规则，恢复时重新解析并注入。需要在真实 Provider 环境验证私有 Git clone 和凭证隔离。路径过滤、PTY、原生 Handle 和 Detached Run 等待独立验证。Gondolin 保留为显式本地后端。
+当前优先接入阿里云 E2B，使用 `[backend].provider = "aliyun"`，通过环境变量提供 API Key 和端点。覆盖第二代沙箱的 prepare、快照恢复、前台命令和 GC。快照需要 Team 开通权限。`region` 与 `teamId` 声明地域和 Team；`[backend.template]` 声明 `specs`（或单个 CPU 与内存）和可选 VPC，显式 build 依次构建全部 specs，prepare 默认使用第一项。`[backend.image]` 用内置 Dockerfile 构建镜像并推送到 `tag` 指向的仓库，Template 直接使用该镜像并跳过安装步骤；`[backend.template.env]` 仅在不使用自定义镜像的安装步骤中生效，值为非机密字面量。私有 OCI 仓库使用非机密用户名和环境变量密码引用，密码仅进入认证后的创建请求，不进入 fingerprint 或资源标签，VPC 内仓库复用模板网络。本地构建和推送使用引擎自身的登录：yzc 在构建前确认已登录 `tag` 指向的仓库，不处理引擎的仓库密码，镜像与构建参数也不包含仓库凭证。显式 build 创建新版本或等待同配置的在建版本。冷启动 prepare 优先复用匹配的模板，配置或 VPC 变化时按需构建。模板 OpenAPI 使用 `aliyunAccessKeyId` 与 `aliyunAccessKeySecret` 引用的 RAM 凭证。本地别名由资源规格生成，如 `2c8g`。阿里云模板名格式为 `yuzhi-<规格>-YYYYMMDD-<序号>`，日期使用 Asia/Shanghai，同地域、Team、规格和日期下序号从 1 开始递增；旧 `YYYY-MM-DD` 日期版本不参与复用或序号分配。新模板就绪后才更新 SQLite 中的模板 ID。托管 VPC 模板可使用空 Profile，由 VPC 路由、安全组和模板配置控制出网。配置了可选的主机规则时，create 和 restore 会应用这些规则。Agent Sandbox 端点默认将主机 Header 规则应用到 HTTPS 443 端口。若后端显式配置 headerInjection = "host"，规则匹配该主机的 HTTPS 443 和明文 HTTP 80。保存快照前清除注入规则，恢复时重新解析并注入；交付前先清除全部凭证，再只注入 runtime 阶段选中的认证。需要在真实 Provider 环境验证私有 Git clone 和凭证隔离。路径过滤、PTY 和 Detached Run 等待独立验证。
 
 实现：
 
-- E2B Driver。
-- Aliyun Adapter。
 - Volcengine Adapter。
 - Provider-specific capability validation。
 - Snapshot expiration handling。
@@ -1566,7 +1513,6 @@ yuzhicai/
 - 可以并行预热多个项目。
 - 可以获取原生 Snapshot Descriptor。
 - 可以前台执行命令并正确传播退出码。
-- 可以通过进程内 `launch` 获取 Provider 原生 Handle 并显式清理。
 - 不支持的 Backend 对 Detached Run 和 PTY 明确返回 capability 错误。
 
 ### 23.2 Isolation
@@ -1600,14 +1546,14 @@ yuzhicai/
 
 ### 23.5 Conditional Detached Delivery
 
-以下验收项仅适用于支持 Detached Sandbox 的 Backend，当前 Gondolin Driver 不需要满足：
+以下验收项仅适用于支持 Detached Sandbox 的 Backend。当前没有已验证支持的后端，它们必须对 Detached Run 明确失败：
 
 - 可以交付初始化完成且脱离创建进程存活的 Sandbox。
 - 外部客户端可以重新连接。
 - 创建进程退出后 Network authentication 持续有效。
 - 消费者可以管理 Sandbox 生命周期。
 
-Gondolin 的前台命令执行和进程内 SDK 消费成功，即满足其运行环境消费相关核心验收。
+前台命令执行成功并正确传播退出码，即满足运行环境消费的核心验收。
 
 ### 23.6 Reusability
 
@@ -1684,4 +1630,3 @@ No cooking. Just coding.
 
 网络不好的话用HTTPS_PROXY=http://192.168.31.101:2080
 开发环境用mise来管理 环境尽可能新 尽量用流行的包
-虚拟化优先用krun，无法使用krun时支持QEMU

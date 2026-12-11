@@ -50,23 +50,26 @@ export class SnapshotService {
     this.#graceMs = options.graceMs ?? 60 * 60_000;
   }
 
-  resolve(projectId: string, backendId: string): SnapshotDescriptor {
+  resolve(projectId: string): SnapshotDescriptor {
     const { config, db } = this.options;
     const project = config.projects[projectId];
-    const backend = config.backends[backendId];
-    const snapshot = project && backend && reusableHead(db, projectId, backendId, snapshotSource(project, backend), this.#now().getTime());
+    if (!project) throw new Error(`Unknown project: ${projectId}`);
+    const backend = config.backend;
+    if (!backend) throw new Error("No [backend] is configured in config.toml");
+    const backendId = backend.provider;
+    const snapshot = reusableHead(db, projectId, backendId, snapshotSource(project, backend), this.#now().getTime());
     if (!snapshot) {
       throw new YuzhicaiError(
         `No ready snapshot for ${projectId} on ${backendId}`,
         4,
-        `Run yzc prepare ${projectId} --backend ${backendId}.`,
+        `Run yzc prepare ${projectId}.`,
       );
     }
     return this.#descriptor(snapshot);
   }
 
-  list(projectId: string, backendId?: string): SnapshotDescriptor[] {
-    return listSnapshots(this.options.db, projectId, backendId).map((snapshot) => this.#descriptor(snapshot));
+  list(projectId: string): SnapshotDescriptor[] {
+    return listSnapshots(this.options.db, projectId).map((snapshot) => this.#descriptor(snapshot));
   }
 
   pin(id: string): void {
@@ -105,43 +108,23 @@ export class SnapshotService {
       else candidates.push(snapshot.id);
     }
 
-    const trackedRefs = new Set(snapshots.map((snapshot) => snapshot.providerSnapshotRef));
-    const orphanOwners = new Map<string, { ref: string; backend: Backend }>();
-    for (const backendId of Object.keys(this.options.config.backends)) {
-      const backend = this.options.backend(backendId);
-      if (!backend.listOrphanSnapshots) continue;
-      for (const ref of await backend.listOrphanSnapshots(trackedRefs, now - this.#graceMs)) {
-        orphanOwners.set(`file:${ref}`, { ref, backend });
-      }
-    }
-    candidates.push(...orphanOwners.keys());
-
     const result: GCResult = { dryRun: Boolean(gcOptions.dryRun), candidates, deleted: [], skipped, errors: [] };
     if (result.dryRun) return result;
     for (const candidate of candidates) {
       try {
-        const orphan = orphanOwners.get(candidate);
-        if (orphan) {
-          if (listAllSnapshots(this.options.db).some((snapshot) => snapshot.providerSnapshotRef === orphan.ref)) {
-            result.skipped.push({ id: candidate, reason: "tracked snapshot" });
-            continue;
-          }
-          await orphan.backend.deleteSnapshot({ ref: orphan.ref });
-        } else {
-          const lease = createLease("delete-snapshot", candidate, randomUUID());
-          const claim = this.#claimDeletion(candidate, lease);
-          if (!claim.snapshot) {
-            result.skipped.push({ id: candidate, reason: claim.reason });
-            continue;
-          }
-          const stopHeartbeat = keepLeaseAlive(this.options.db, lease);
-          try {
-            await this.options.backend(claim.snapshot.backendId).deleteSnapshot({ ref: claim.snapshot.providerSnapshotRef });
-            deleteSnapshot(this.options.db, candidate);
-          } finally {
-            stopHeartbeat();
-            releaseLease(this.options.db, lease);
-          }
+        const lease = createLease("delete-snapshot", candidate, randomUUID());
+        const claim = this.#claimDeletion(candidate, lease);
+        if (!claim.snapshot) {
+          result.skipped.push({ id: candidate, reason: claim.reason });
+          continue;
+        }
+        const stopHeartbeat = keepLeaseAlive(this.options.db, lease);
+        try {
+          await this.options.backend(claim.snapshot.backendId).deleteSnapshot({ ref: claim.snapshot.providerSnapshotRef });
+          deleteSnapshot(this.options.db, candidate);
+        } finally {
+          stopHeartbeat();
+          releaseLease(this.options.db, lease);
         }
         result.deleted.push(candidate);
       } catch (error) {
@@ -186,13 +169,13 @@ export class SnapshotService {
 
   #descriptor(snapshot: Snapshot): SnapshotDescriptor {
     const project = this.options.config.projects[snapshot.projectId];
-    const backend = this.options.config.backends[snapshot.backendId];
-    if (!project || !backend) throw new Error(`Snapshot references unknown project or backend: ${snapshot.id}`);
+    const backend = this.options.config.backend;
+    if (!project || backend?.provider !== snapshot.backendId) throw new Error(`Snapshot references unknown project or backend: ${snapshot.id}`);
     return {
       id: snapshot.id,
       project: snapshot.projectId,
       backend: snapshot.backendId,
-      driver: backend.driver,
+      driver: "e2b",
       snapshotRef: snapshot.providerSnapshotRef,
       commit: snapshot.gitCommit,
       workspace: snapshotMetadata(snapshot).workspace ?? project.workspace!,

@@ -1,7 +1,8 @@
 import { isIP } from "node:net";
 import { z } from "zod";
+import { ConfigurationError } from "../core/errors.js";
 
-const projectIdSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]*$/, "project ID must be filesystem-safe");
+export const projectIdSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]*$/, "project ID must be filesystem-safe");
 const hostSchema = z.string().toLowerCase().refine(
   (value) => !value.includes("*") && /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(value),
   "expected an exact host without wildcards",
@@ -29,8 +30,15 @@ const environmentValue = z.string().refine(
 );
 const literalEnvironmentSchema = z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), environmentValue);
 
-const buildArgumentSchema = z.string().regex(/^[^\s\x00-\x1f\x7f]+$/, "expected a non-empty value without whitespace or control characters");
-const buildPathSchema = z.string().min(1).refine((value) => !/[\x00-\x1f\x7f]/.test(value), "path must not contain control characters");
+/** Tools installed user-globally with mise in every built-in image, before `[backend.image].extraMiseTools`. */
+export const defaultMiseTools: readonly string[] = ["fd@latest", "rg@latest"];
+
+const toolSchema = z.string().regex(/^[^\s\x00-\x1f\x7f]+$/, "expected a mise tool such as pi@latest");
+/** An OCI image reference: an optional registry host and repository, then an optional tag or digest. */
+export const imageReferenceSchema = z.string().regex(
+  /^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/,
+  "expected an image reference such as registry.example.com/team/image:tag",
+);
 const proxySchema = z.string().refine((value) => {
   if (/[\x00-\x20\x7f]/.test(value)) return false;
   try {
@@ -40,21 +48,9 @@ const proxySchema = z.string().refine((value) => {
     return false;
   }
 }, "proxy must be an HTTP(S) URL without embedded credentials");
-
-const baseImageSchema = z.strictObject({
-  image: buildArgumentSchema,
-  baseImage: buildArgumentSchema,
-  engine: z.enum(["docker", "podman"]).optional(),
-  platform: z.literal("linux/amd64").default("linux/amd64"),
-  dockerfile: buildPathSchema.default("images/yuzhicai-pi/Dockerfile"),
-  context: buildPathSchema.default("images/yuzhicai-pi"),
-  miseDefaultTools: z.array(buildArgumentSchema).min(1).default(["fd@latest", "rg@latest", "pi@latest"]),
-  proxy: proxySchema.optional(),
-  noProxy: z.string().min(1).refine((value) => !/[\x00-\x1f\x7f]/.test(value), "noProxy must not contain control characters").optional(),
-});
+const noProxySchema = z.string().min(1).refine((value) => !/[\x00-\x1f\x7f]/.test(value), "noProxy must not contain control characters");
 
 const defaultsSchema = z.strictObject({
-  backend: z.string().min(1).optional(),
   network: z.string().min(1).optional(),
   retention: z.number().int().positive().default(3),
   concurrency: z.number().int().positive().default(4),
@@ -62,16 +58,21 @@ const defaultsSchema = z.strictObject({
   hosts: z.record(ipAddressSchema, z.array(hostSchema).min(1)).optional(),
 }).default({ retention: 3, concurrency: 4 });
 
-const gondolinBackendSchema = z.strictObject({
-  driver: z.literal("gondolin"),
-  template: z.string().min(1),
-  concurrency: z.number().int().positive().default(3),
-  vmm: z.enum(["krun", "qemu"]).default("krun"),
-  memory: z.string().min(1).default("2G"),
-  cpus: z.number().int().positive().default(2),
-  rootfsSize: z.union([z.string().min(1), z.number().positive()]).optional(),
-  startTimeoutMs: z.number().int().positive().optional(),
+const imageSchema = z.strictObject({
+  tag: imageReferenceSchema,
+  push: z.boolean().default(true),
+  extraMiseTools: z.array(toolSchema).default([]),
+  baseImage: imageReferenceSchema.optional(),
+  engine: z.enum(["docker", "podman"]).optional(),
+  proxy: proxySchema.optional(),
+  noProxy: noProxySchema.optional(),
 });
+
+const registryAuthSchema = z.strictObject({
+  username: z.string().min(1).refine((value) => !/[\x00-\x1f\x7f]/.test(value), "registry username must not contain control characters"),
+  password: secretReferenceSchema,
+});
+const imageRegistrySchema = z.strictObject({ auth: registryAuthSchema.optional() });
 
 const aliyunMemoryLimit = Math.floor(Number.MAX_SAFE_INTEGER / 1024);
 
@@ -93,191 +94,281 @@ const aliyunSizeSchema = z.string().superRefine((alias, context) => {
   }
 });
 
-const aliyunTemplateSchema = z.strictObject({
-  region: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)+$/),
-  teamId: z.string().min(1),
+const templateSchema = z.strictObject({
+  specs: z.array(aliyunSizeSchema).min(1).refine((specs) => new Set(specs).size === specs.length, "template specs must be unique").optional(),
   cpu: z.number().int().positive().optional(),
   memoryGiB: z.number().int().positive().max(aliyunMemoryLimit).optional(),
-  sizes: z.array(aliyunSizeSchema).min(1).refine((sizes) => new Set(sizes).size === sizes.length, "template sizes must be unique").optional(),
-  env: literalEnvironmentSchema.optional(),
-  diskGiB: z.number().int().positive().max(Math.floor(Number.MAX_SAFE_INTEGER / 1024)).default(15),
+  diskGiB: z.number().int().positive().max(aliyunMemoryLimit).default(15),
   buildTimeoutMs: z.number().int().positive().default(20 * 60_000),
-  image: z.string().min(1).optional(),
-  prebuilt: z.boolean().optional(),
-  registryAuth: z.strictObject({
-    username: z.string().min(1),
-    password: secretReferenceSchema,
-  }).optional(),
+  image: imageReferenceSchema.optional(),
   internetAccess: z.boolean().default(true),
-  vpc: z.strictObject({
-    id: z.string().regex(/^vpc-[a-z0-9]+$/),
-    vSwitchIds: z.array(z.string().regex(/^vsw-[a-z0-9]+$/)).min(1),
-    securityGroupId: z.string().regex(/^sg-[a-z0-9]+$/),
-  }).optional(),
-}).superRefine((build, context) => {
-  if (build.sizes && (build.cpu !== undefined || build.memoryGiB !== undefined)) {
-    context.addIssue({ code: "custom", path: ["sizes"], message: "use either sizes or cpu and memoryGiB" });
-  } else if (!build.sizes && (build.cpu === undefined || build.memoryGiB === undefined)) {
-    context.addIssue({ code: "custom", path: ["sizes"], message: "configure sizes or both cpu and memoryGiB" });
+  vpcId: z.string().regex(/^vpc-[a-z0-9]+$/).optional(),
+  vSwitchIds: z.array(z.string().regex(/^vsw-[a-z0-9]+$/)).min(1).optional(),
+  securityGroupId: z.string().regex(/^sg-[a-z0-9]+$/).optional(),
+  env: literalEnvironmentSchema.optional(),
+}).superRefine((template, context) => {
+  if (template.specs && (template.cpu !== undefined || template.memoryGiB !== undefined)) {
+    context.addIssue({ code: "custom", path: ["specs"], message: "use either specs or cpu and memoryGiB" });
+  } else if (!template.specs && (template.cpu === undefined || template.memoryGiB === undefined)) {
+    context.addIssue({ code: "custom", path: ["specs"], message: "configure specs or both cpu and memoryGiB" });
   }
-  if (build.prebuilt && !build.image) {
-    context.addIssue({ code: "custom", path: ["prebuilt"], message: "prebuilt requires an image" });
+  const vpc = ["vpcId", "vSwitchIds", "securityGroupId"] as const;
+  if (vpc.some((key) => template[key] !== undefined)) {
+    for (const key of vpc) {
+      if (template[key] === undefined) context.addIssue({ code: "custom", path: [key], message: "a VPC template needs vpcId, vSwitchIds and securityGroupId" });
+    }
   }
-  if (build.registryAuth && !build.prebuilt) {
-    context.addIssue({ code: "custom", path: ["registryAuth"], message: "registryAuth requires prebuilt mode" });
+  if (template.image && template.env) {
+    context.addIssue({ code: "custom", path: ["env"], message: "env configures tool installation, which a custom image skips" });
   }
-}).transform((build) => ({
-  ...build,
-  ...(build.sizes ? parseAliyunTemplateSize(build.sizes[0]!) : { cpu: build.cpu!, memoryGiB: build.memoryGiB! }),
-}));
+});
 
-export function aliyunTemplateAlias(build: { cpu: number; memoryGiB: number }): string {
-  return `${build.cpu}c${build.memoryGiB}g`;
-}
+/** An AccessKey ID is an identifier: a literal, or an environment reference like the secret. */
+const accessKeyIdSchema = z.string().regex(/^[A-Za-z0-9._-]+$/, "expected an AccessKey ID or an env:VARIABLE_NAME reference")
+  .or(secretReferenceSchema);
 
 const aliyunBackendSchema = z.strictObject({
-  driver: z.literal("e2b"),
   provider: z.literal("aliyun"),
-  headerInjection: z.enum(["https", "host"]).optional(),
-  template: z.string().min(1).optional(),
-  build: aliyunTemplateSchema.optional(),
-  concurrency: z.number().int().positive().default(3),
+  region: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)+$/),
+  teamId: z.string().min(1),
   apiKey: secretReferenceSchema.default("env:E2B_API_KEY"),
+  aliyunAccessKeyId: accessKeyIdSchema.default("env:ALIBABA_CLOUD_ACCESS_KEY_ID"),
+  aliyunAccessKeySecret: secretReferenceSchema.default("env:ALIBABA_CLOUD_ACCESS_KEY_SECRET"),
+  concurrency: z.number().int().positive().default(3),
   timeoutMs: z.number().int().positive().default(30 * 60_000),
+  headerInjection: z.enum(["https", "host"]).optional(),
+  /** An existing Template ID, or a declaration that yuzhicai builds and versions. */
+  template: z.union([z.string().min(1), templateSchema]).optional(),
+  image: imageSchema.optional(),
+  imageRegistry: imageRegistrySchema.optional(),
 }).superRefine((backend, context) => {
-  if (!backend.build && !backend.template) {
-    context.addIssue({ code: "custom", path: ["template"], message: "configure a template ID or a build declaration" });
+  if (backend.template === undefined) {
+    context.addIssue({ code: "custom", path: ["template"], message: "configure an existing template ID or a [backend.template] declaration" });
   }
-  if (backend.build && backend.template && backend.template !== aliyunTemplateAlias(backend.build)) {
-    context.addIssue({ code: "custom", path: ["template"], message: "the managed template alias is derived from CPU and memory" });
+  if (backend.imageRegistry && !backend.image && !(typeof backend.template === "object" && backend.template?.image)) {
+    context.addIssue({ code: "custom", path: ["imageRegistry"], message: "imageRegistry needs [backend.image] or template.image" });
   }
-}).transform((backend) => ({
-  ...backend,
-  template: backend.build ? aliyunTemplateAlias(backend.build) : backend.template!,
-}));
+});
 
-const backendSchema = z.discriminatedUnion("driver", [gondolinBackendSchema, aliyunBackendSchema]);
+const backendSchema = aliyunBackendSchema;
 
 const headerNameSchema = z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/, "invalid header name");
+const authorizationEnvironment = z.strictObject({ env: literalEnvironmentSchema.optional() });
 
-const authorizationSchema = z.discriminatedUnion("type", [
-  z.strictObject({
+export const authorizationSchema = z.discriminatedUnion("type", [
+  authorizationEnvironment.extend({
     host: hostSchema,
     type: z.literal("basic_auth"),
-    args: z.tuple([
-      z.string().min(1).refine((value) => !/[:\x00-\x1f\x7f]/.test(value), "invalid Basic Auth username"),
-      secretReferenceSchema,
-    ]),
-    env: literalEnvironmentSchema.optional(),
+    args: z.strictObject({
+      userName: z.string().min(1).refine((value) => !/[:\x00-\x1f\x7f]/.test(value), "invalid Basic Auth username"),
+      password: secretReferenceSchema,
+    }),
+    availableInRuntime: z.boolean().default(false),
   }),
-  z.strictObject({
+  authorizationEnvironment.extend({
     host: hostSchema,
     type: z.enum(["gitlab", "github"]),
-    args: z.tuple([secretReferenceSchema]),
-    env: literalEnvironmentSchema.optional(),
+    args: z.strictObject({ token: secretReferenceSchema }),
+    availableInRuntime: z.boolean().default(false),
   }),
-  z.strictObject({
+  authorizationEnvironment.extend({
     host: hostSchema,
     type: z.literal("header"),
-    args: z.tuple([headerNameSchema, secretReferenceSchema]),
-    env: literalEnvironmentSchema.optional(),
+    args: z.strictObject({ header: headerNameSchema, value: secretReferenceSchema }),
+    availableInRuntime: z.boolean().default(false),
   }),
 ]);
 
 export function authorizationHeaderName(authorization: Authorization): string {
-  return authorization.type === "header" ? authorization.args[0] : "Authorization";
+  return authorization.type === "header" ? authorization.args.header : "Authorization";
 }
 
-function* duplicateAuthorizationHeaders({ authorization, headers }: NetworkProfile) {
+export function authorizationSecretReference(authorization: Authorization): string {
+  switch (authorization.type) {
+    case "basic_auth": return authorization.args.password;
+    case "header": return authorization.args.value;
+    default: return authorization.args.token;
+  }
+}
+
+/** Declared host rules. Credentials are never declared here; each phase attaches its selected authorizations. */
+const networkProfileSchema = z.strictObject({
+  allowed: z.array(hostSchema).optional(),
+  denied: z.array(hostSchema).default([]),
+  paths: z.record(hostSchema, pathRuleSchema).default({}),
+});
+
+export type NetworkProfile = z.output<typeof networkProfileSchema>;
+/** A network profile together with the authorizations a project phase selects. */
+export type EffectiveNetworkProfile = NetworkProfile & { authorization?: Authorization[] };
+
+function* duplicateAuthorizationHeaders({ authorization }: EffectiveNetworkProfile) {
   const seen = new Set<string>();
   for (const [index, entry] of (authorization ?? []).entries()) {
     const { host } = entry;
     const header = authorizationHeaderName(entry);
-    const name = header.toLowerCase();
-    const key = `${host}:${name}`;
-    if (seen.has(key) || Object.keys(headers[host] ?? {}).some((existing) => existing.toLowerCase() === name)) {
-      yield { index, host, header };
-    }
+    const key = `${host}:${header.toLowerCase()}`;
+    if (seen.has(key)) yield { index, host, header };
     seen.add(key);
   }
 }
 
-const networkProfileSchema = z.strictObject({
-  allowed: z.array(hostSchema).optional(),
-  denied: z.array(hostSchema).default([]),
-  allowedInternal: z.array(hostSchema).optional(),
-  headers: z.record(hostSchema, z.record(headerNameSchema, secretReferenceSchema)).default({}),
-  authorization: z.array(authorizationSchema).optional(),
-  paths: z.record(hostSchema, pathRuleSchema).default({}),
-}).superRefine((profile, context) => {
-  for (const [index, entry] of (profile.authorization ?? []).entries()) {
-    if (entry.env) context.addIssue({
-      code: "custom", path: ["authorization", index, "env"], message: "env is supported only on a named authorization",
-    });
-  }
-  for (const { index, host, header } of duplicateAuthorizationHeaders(profile)) {
-    context.addIssue({ code: "custom", path: ["authorization", index], message: `duplicate ${header} for host ${host}` });
-  }
+const phaseSchema = z.strictObject({
+  authorizations: z.array(z.string().min(1)).default([]),
+  envs: literalEnvironmentSchema.default({}),
 });
+
+export const phases: readonly Phase[] = ["snapshot", "runtime"];
+export type Phase = "snapshot" | "runtime";
 
 const projectSchema = z.strictObject({
   repository: repositorySchema,
   branch: z.string().min(1).optional(),
   workspace: z.string().startsWith("/").optional(),
-  backends: z.array(z.string().min(1)).default([]),
-  network: z.string().min(1).optional(),
-  authorizations: z.array(z.string().min(1)).optional(),
-  env: literalEnvironmentSchema.optional(),
   enabled: z.boolean().default(true),
   trusted: z.boolean().default(false),
+  network: z.string().min(1).optional(),
   schedule: z.string().min(1).optional(),
   cleanSchedule: z.string().min(1).optional(),
+  snapshot: phaseSchema.prefault({}),
+  runtime: phaseSchema.prefault({}),
 });
 
-const configSchema = z.strictObject({
+/**
+ * One configuration is three TOML files in one directory. `config.toml` holds the backend and
+ * prepare behaviour, `authorizations.toml` holds credential references and `runtime.toml` holds projects.
+ */
+export const configFileSchema = z.strictObject({
+  backend: backendSchema.optional(),
   defaults: defaultsSchema,
-  "base-image": baseImageSchema.optional(),
-  backends: z.record(z.string().min(1), backendSchema).default({}),
   "network-profiles": z.record(z.string().min(1), networkProfileSchema).default({}),
-  authorization: z.record(z.string().min(1), authorizationSchema).default({}),
+});
+export const authorizationsFileSchema = z.strictObject({
+  authorizations: z.record(z.string().min(1), authorizationSchema).default({}),
+});
+export const runtimeFileSchema = z.strictObject({
   projects: z.record(z.string().min(1), projectSchema).default({}),
 });
 
+const configSchema = z.strictObject({
+  ...configFileSchema.shape,
+  ...authorizationsFileSchema.shape,
+  ...runtimeFileSchema.shape,
+});
+
 export type Config = z.output<typeof configSchema>;
-export type BaseImageSpec = z.output<typeof baseImageSchema>;
 export type ProjectSpec = z.output<typeof projectSchema>;
 export type BackendSpec = z.output<typeof backendSchema>;
-export type GondolinBackendSpec = z.output<typeof gondolinBackendSchema>;
-export type AliyunTemplateSpec = z.output<typeof aliyunTemplateSchema>;
 export type AliyunBackendSpec = z.output<typeof aliyunBackendSchema>;
-export type NetworkProfile = z.output<typeof networkProfileSchema>;
+export type AliyunTemplateDeclaration = z.output<typeof templateSchema>;
+export type ImageSpec = z.output<typeof imageSchema>;
+export type RegistryAuth = z.output<typeof registryAuthSchema>;
 export type Authorization = z.output<typeof authorizationSchema>;
 
-const publicProfile: NetworkProfile = { denied: [], headers: {}, paths: {} };
+/** A template declaration resolved against its backend: the complete input of a managed template build. */
+export interface AliyunTemplateSpec {
+  region: string;
+  teamId: string;
+  accessKeyId: string;
+  accessKeySecret: string;
+  specs?: string[];
+  cpu: number;
+  memoryGiB: number;
+  diskGiB: number;
+  buildTimeoutMs: number;
+  image?: string;
+  internetAccess: boolean;
+  vpcId?: string;
+  vSwitchIds?: string[];
+  securityGroupId?: string;
+  env?: Record<string, string>;
+  registryAuth?: RegistryAuth;
+}
 
-export function projectNetworkProfile(config: Config, projectId: string, override?: string): NetworkProfile {
+export function aliyunTemplateAlias(build: { cpu: number; memoryGiB: number }): string {
+  return `${build.cpu}c${build.memoryGiB}g`;
+}
+
+export function aliyunTemplateSpec(backend: AliyunBackendSpec): AliyunTemplateSpec | undefined {
+  if (typeof backend.template !== "object" || !backend.template) return undefined;
+  const declaration = backend.template;
+  return {
+    region: backend.region,
+    teamId: backend.teamId,
+    accessKeyId: backend.aliyunAccessKeyId,
+    accessKeySecret: backend.aliyunAccessKeySecret,
+    ...(declaration.specs ? { ...parseAliyunTemplateSize(declaration.specs[0]!), specs: declaration.specs } : { cpu: declaration.cpu!, memoryGiB: declaration.memoryGiB! }),
+    diskGiB: declaration.diskGiB,
+    buildTimeoutMs: declaration.buildTimeoutMs,
+    internetAccess: declaration.internetAccess,
+    ...(declaration.image ?? backend.image ? { image: declaration.image ?? backend.image!.tag } : {}),
+    ...(declaration.vpcId !== undefined ? { vpcId: declaration.vpcId, vSwitchIds: declaration.vSwitchIds!, securityGroupId: declaration.securityGroupId! } : {}),
+    ...(declaration.env ? { env: declaration.env } : {}),
+    ...(backend.imageRegistry?.auth ? { registryAuth: backend.imageRegistry.auth } : {}),
+  };
+}
+
+/** The template a sandbox starts from when no snapshot is restored. */
+export function backendTemplateRef(backend: BackendSpec): string {
+  const build = aliyunTemplateSpec(backend);
+  return build ? aliyunTemplateAlias(build) : backend.template as string;
+}
+
+const publicProfile: NetworkProfile = { denied: [], paths: {} };
+
+export function phaseAuthorizations(config: Config, projectId: string, phase: Phase): Authorization[] {
   const project = config.projects[projectId];
-  if (!project) throw new Error(`Unknown project: ${projectId}`);
+  if (!project) throw new ConfigurationError(`Unknown project: ${projectId}`);
+  return project[phase].authorizations.map((name) => {
+    const authorization = config.authorizations[name];
+    if (!authorization) throw new ConfigurationError(`Project ${projectId} references unknown authorization in its ${phase} phase: ${name}`);
+    if (phase === "runtime" && !authorization.availableInRuntime) {
+      throw new ConfigurationError(
+        `Authorization ${name} is not available at runtime`,
+        `Set availableInRuntime = true on [authorizations.${name}] in authorizations.toml.`,
+      );
+    }
+    return authorization;
+  });
+}
+
+/** The host rules and credentials that apply to a project phase. `override` replaces the host rules only. */
+export function phaseNetworkProfile(
+  config: Config, projectId: string, phase: Phase, override?: string,
+): EffectiveNetworkProfile {
+  const project = config.projects[projectId];
+  if (!project) throw new ConfigurationError(`Unknown project: ${projectId}`);
   const name = override ?? project.network ?? config.defaults.network;
   if (name !== undefined && !Object.hasOwn(config["network-profiles"], name)) {
-    throw new Error(`Project ${projectId} references unknown network profile: ${name}`);
+    throw new ConfigurationError(`Project ${projectId} references unknown network profile: ${name}`);
   }
   const base = name === undefined ? publicProfile : config["network-profiles"][name]!;
-  const shared = (project.authorizations ?? []).map((id) => {
-    if (!Object.hasOwn(config.authorization, id)) {
-      throw new Error(`Project ${projectId} references unknown authorization: ${id}`);
-    }
-    return config.authorization[id]!;
-  });
-  const profile = shared.length ? { ...base, authorization: [...(base.authorization ?? []), ...shared] } : base;
+  const authorization = phaseAuthorizations(config, projectId, phase);
+  const profile = authorization.length ? { ...base, authorization } : base;
   for (const { host, header } of duplicateAuthorizationHeaders(profile)) {
-    throw new Error(`Project ${projectId} has duplicate ${header} for host ${host}`);
+    throw new ConfigurationError(`Project ${projectId} has duplicate ${header} for host ${host}`);
   }
-  if (!project.trusted && (profile.authorization?.length
-    || Object.values(profile.headers).some((headers) => Object.keys(headers).length > 0))) {
-    throw new Error(`Project ${projectId} must be explicitly trusted to use a credentialed network profile`);
+  if (!project.trusted && authorization.length) {
+    throw new ConfigurationError(
+      `Project ${projectId} must be explicitly trusted to use authorizations in its ${phase} phase`,
+      `Set trusted = true on [projects.${projectId}] in runtime.toml.`,
+    );
   }
   return profile;
+}
+
+export interface ConfigSources {
+  config: unknown;
+  authorizations: unknown;
+  runtime: unknown;
+}
+
+export function parseConfigSources({ config, authorizations, runtime }: ConfigSources): Config {
+  return parseConfig({
+    ...configFileSchema.parse(config),
+    ...authorizationsFileSchema.parse(authorizations),
+    ...runtimeFileSchema.parse(runtime),
+  });
 }
 
 export function parseConfig(input: unknown): Config {
@@ -285,16 +376,10 @@ export function parseConfig(input: unknown): Config {
   for (const [id, project] of Object.entries(config.projects)) {
     projectIdSchema.parse(id);
     project.workspace ??= `/workspace/${id}`;
-    for (const backend of project.backends) {
-      if (!config.backends[backend]) throw new Error(`Project ${id} references unknown backend: ${backend}`);
-    }
-    projectNetworkProfile(config, id);
-  }
-  if (config.defaults.backend && !config.backends[config.defaults.backend]) {
-    throw new Error(`Defaults reference unknown backend: ${config.defaults.backend}`);
+    for (const phase of phases) phaseNetworkProfile(config, id, phase);
   }
   if (config.defaults.network && !config["network-profiles"][config.defaults.network]) {
-    throw new Error(`Defaults reference unknown network profile: ${config.defaults.network}`);
+    throw new ConfigurationError(`Defaults reference unknown network profile: ${config.defaults.network}`);
   }
   return config;
 }

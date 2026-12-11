@@ -1,10 +1,11 @@
 import { Writable } from "node:stream";
 import { CommandExitError, NotFoundError, Sandbox, type CommandStartOpts, type SandboxNetworkUpdate, type SandboxOpts } from "e2b";
-import type { AliyunTemplateBuilder, BuiltTemplate } from "./template.js";
-import type { AliyunBackendSpec } from "../../config/schema.js";
+import type { BuiltTemplate } from "./template.js";
+import type { AliyunBackendSpec, AliyunTemplateSpec } from "../../config/schema.js";
 import { ProviderError, UnsupportedCapabilityError } from "../../core/errors.js";
 import { networkSecretValues } from "../../network/profiles.js";
 import { redact, resolveSecret, safeErrorMessage, type SecretEnvironment } from "../../network/secrets.js";
+import type { ResolvedNetworkProfile } from "../../network/profiles.js";
 import type { Backend, BackendCapabilities, BackendDoctorCheck, Command, ExecResult, SandboxOptions, SandboxRef, SavedSnapshot, SnapshotRef } from "../types.js";
 
 type NetworkOptions = Pick<SandboxOpts, "allowInternetAccess" | "network">;
@@ -12,7 +13,21 @@ type NetworkOptions = Pick<SandboxOpts, "allowInternetAccess" | "network">;
 interface AttachedSandbox {
   sandbox: Sandbox;
   secretValues: string[];
-  snapshotNetwork?: SandboxNetworkUpdate;
+  /** The sandbox network without credential rules, restored before a snapshot is taken. */
+  clearedNetwork?: SandboxNetworkUpdate;
+}
+
+/** The provider network state of a sandbox: host selectors plus the credential rules. */
+function networkUpdate(
+  network: NetworkOptions,
+  rules: NonNullable<NetworkOptions["network"]>["rules"] = network.network?.rules ?? {},
+): SandboxNetworkUpdate & { rules: NonNullable<SandboxNetworkUpdate["rules"]> } {
+  return {
+    allowInternetAccess: network.allowInternetAccess ?? true,
+    ...(network.network?.allowOut !== undefined ? { allowOut: network.network.allowOut } : {}),
+    ...(network.network?.denyOut !== undefined ? { denyOut: network.network.denyOut } : {}),
+    rules,
+  };
 }
 
 type Connection = { domain: string; apiUrl: string; apiKey: string };
@@ -31,6 +46,12 @@ const defaultSdk: AliyunSdk = {
 
 const snapshotLifetimeMs = 7 * 24 * 60 * 60_000;
 
+/** Templates that yuzhicai builds and versions itself, instead of consuming an existing Template ID. */
+export interface ManagedTemplates {
+  template: AliyunTemplateSpec;
+  ensure(signal?: AbortSignal, size?: string, options?: { rebuild?: boolean }): Promise<BuiltTemplate>;
+}
+
 export class AliyunE2BDriver implements Backend {
   readonly #sandboxes = new Map<string, AttachedSandbox>();
 
@@ -38,7 +59,7 @@ export class AliyunE2BDriver implements Backend {
     private readonly config: AliyunBackendSpec,
     private readonly env: SecretEnvironment = process.env,
     private readonly sdk: AliyunSdk = defaultSdk,
-    private readonly builder?: Pick<AliyunTemplateBuilder, "ensure">,
+    private readonly managed?: ManagedTemplates,
   ) {}
 
   capabilities(): BackendCapabilities {
@@ -48,14 +69,13 @@ export class AliyunE2BDriver implements Backend {
       concurrentSnapshotRestoration: null,
       snapshotDeletion: true,
       nativeHttpEgressHeaderReplacement: this.env.E2B_DOMAIN?.trim().endsWith(".sandbox.aliyuncs.com") === true,
-      hostNetworkPolicy: Boolean(this.config.build?.vpc),
+      hostNetworkPolicy: this.managed?.template.vpcId !== undefined,
       pathNetworkPolicy: false,
       sandboxReconnection: null,
       sandboxLifetimeIndependentOfClient: null,
       detachedSandbox: false,
       pty: false,
       snapshotExternalAccess: null,
-      snapshotTerminatesSource: false,
     };
   }
 
@@ -69,18 +89,18 @@ export class AliyunE2BDriver implements Backend {
   }
 
   buildTemplate(signal?: AbortSignal, size?: string): Promise<BuiltTemplate> {
-    return this.#templateBuilder().ensure(signal, size, { rebuild: true });
+    return this.#managed().ensure(signal, size, { rebuild: true });
   }
 
-  #templateBuilder() {
-    if (!this.builder) throw new UnsupportedCapabilityError("Declare an Aliyun template build for this backend.");
-    return this.builder;
+  #managed(): ManagedTemplates {
+    if (!this.managed) throw new UnsupportedCapabilityError("Declare [backend.template] to build Aliyun templates.");
+    return this.managed;
   }
 
   async create(template: string, options: SandboxOptions): Promise<SandboxRef> {
     const network = this.#networkOptions(options);
     this.#connection();
-    const built = this.config.build ? await this.#templateBuilder().ensure(options.signal) : undefined;
+    const built = this.managed ? await this.managed.ensure(options.signal) : undefined;
     const ref = await this.#start(built?.templateId ?? template, options, network);
     return built ? { ...ref, templateRef: built.templateId } : ref;
   }
@@ -102,22 +122,17 @@ export class AliyunE2BDriver implements Backend {
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.sessionLabel ? { metadata: { yuzhicaiSession: options.sessionLabel } } : {}),
       });
-      const snapshotNetwork: SandboxNetworkUpdate = {
-        allowInternetAccess: network.allowInternetAccess ?? true,
-        ...(network.network?.allowOut !== undefined ? { allowOut: network.network.allowOut } : {}),
-        ...(network.network?.denyOut !== undefined ? { denyOut: network.network.denyOut } : {}),
-        rules: {},
-      };
+      const clearedNetwork = networkUpdate(network, {});
       this.#sandboxes.set(sandbox.sandboxId, {
         sandbox,
         secretValues,
-        ...(network.network?.rules ? { snapshotNetwork } : {}),
+        ...(network.network?.rules ? { clearedNetwork } : {}),
       });
       return { id: sandbox.sandboxId };
     }, undefined, secretValues);
   }
 
-  #networkOptions(options: SandboxOptions): NetworkOptions {
+  #networkOptions(options: Pick<SandboxOptions, "network">): NetworkOptions {
     const profile = options.network;
     if (Object.keys(profile.paths).length) {
       throw new UnsupportedCapabilityError("Aliyun E2B cannot apply path rules in this network profile.");
@@ -133,8 +148,8 @@ export class AliyunE2BDriver implements Backend {
         host + rulePort, [{ transform: { headers } }],
       ])) } : {}),
     };
-    if (this.config.build?.vpc) {
-      const allowed = profile.allowed ?? profile.allowedInternal;
+    if (this.managed?.template.vpcId !== undefined) {
+      const allowed = profile.allowed;
       if (!allowed) {
         // The template governs the platform's public route. SDK-level default-deny also blocks VPC access.
         return {
@@ -147,10 +162,10 @@ export class AliyunE2BDriver implements Backend {
       const allowOut = [...new Set(allowed)].filter((host) => !profile.denied.includes(host));
       return { allowInternetAccess: false, network: { ...ingressAndTransforms, allowOut } };
     }
-    if (profile.allowed !== undefined || profile.denied.length || profile.allowedInternal?.length) {
+    if (profile.allowed !== undefined || profile.denied.length) {
       throw new UnsupportedCapabilityError("Aliyun E2B without a managed VPC template cannot apply host allow or deny lists on this template.");
     }
-    return { allowInternetAccess: this.config.build?.internetAccess ?? true, network: ingressAndTransforms };
+    return { allowInternetAccess: this.managed?.template.internetAccess ?? true, network: ingressAndTransforms };
   }
 
   async exec(ref: SandboxRef, command: Command): Promise<ExecResult> {
@@ -203,12 +218,31 @@ export class AliyunE2BDriver implements Backend {
     }, undefined, secretValues);
   }
 
+  /**
+   * Replace the egress configuration of a live sandbox. The provider documents an atomic
+   * replacement; clearing first keeps that guarantee even if it ever merged rule sets instead.
+   */
+  async applyNetwork(ref: SandboxRef, network: ResolvedNetworkProfile, signal?: AbortSignal): Promise<void> {
+    const attachment = this.#sandbox(ref);
+    const update = networkUpdate(this.#networkOptions({ network }));
+    const credentials = Object.keys(update.rules).length > 0;
+    const secretValues = networkSecretValues(network);
+    const options = signal ? { signal } : {};
+    await this.#call(async () => {
+      await attachment.sandbox.updateNetwork({ ...update, rules: {} }, options);
+      if (credentials) await attachment.sandbox.updateNetwork(update, options);
+    }, undefined, [...attachment.secretValues, ...secretValues]);
+    attachment.secretValues = secretValues;
+    if (credentials) attachment.clearedNetwork = { ...update, rules: {} };
+    else delete attachment.clearedNetwork;
+  }
+
   async snapshot(ref: SandboxRef, id: string, name?: string): Promise<SavedSnapshot> {
     const attachment = this.#sandbox(ref);
     return this.#call(async () => {
-      if (attachment.snapshotNetwork) {
-        await attachment.sandbox.updateNetwork(attachment.snapshotNetwork);
-        delete attachment.snapshotNetwork;
+      if (attachment.clearedNetwork) {
+        await attachment.sandbox.updateNetwork(attachment.clearedNetwork);
+        delete attachment.clearedNetwork;
       }
       const expiresAt = new Date(Date.now() + snapshotLifetimeMs).toISOString();
       const snapshot = await attachment.sandbox.createSnapshot({ name: name ?? `yzc-${id}`, requestTimeoutMs: 120_000 });
@@ -239,11 +273,9 @@ export class AliyunE2BDriver implements Backend {
       || apiUrl !== `https://api.${domain}`) {
       throw new Error("Configure a matching Aliyun E2B endpoint pair using E2B_API_URL and E2B_DOMAIN.");
     }
-    if (this.config.build) {
-      const { region } = this.config.build;
-      if (domain !== `${region}.sandbox.aliyuncs.com` && domain !== `${region}-vpc.sandbox.aliyuncs.com`) {
-        throw new Error("Use the Agent Sandbox E2B endpoint matching the managed template region.");
-      }
+    const { region } = this.config;
+    if (domain !== `${region}.sandbox.aliyuncs.com` && domain !== `${region}-vpc.sandbox.aliyuncs.com`) {
+      throw new Error(`Use the Agent Sandbox E2B endpoint matching region ${region}.`);
     }
     return { domain, apiUrl, apiKey: resolveSecret(this.config.apiKey, this.env) };
   }

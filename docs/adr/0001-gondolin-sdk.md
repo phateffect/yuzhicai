@@ -11,3 +11,5 @@ The SDK provides typed VM creation, argv execution, checkpoints, resume overlays
 ## Consequences
 
 `VM.create` and `checkpoint.resume` are isolated in `GondolinDriver`. QEMU and krun are explicit `vmm` choices; failures never trigger silent fallback. Public Core remains limited to projects, preparation, snapshots and environment delivery. The direct SDK VM is Embedded: foreground CLI execution keeps the creator alive, and `launch` returns the native VM with explicit disposal ownership. Detached delivery is rejected without a daemon or supervisor.
+
+Superseded by ADR 0011: Gondolin support was removed, and with it the only Embedded backend and its native VM handle. Foreground run keeps owning the sandbox until the command exits.

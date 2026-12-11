@@ -1,0 +1,17 @@
+# Projects. The snapshot phase selects what prepare uses; the runtime phase selects what a restored sandbox uses.
+[projects.kt-mixer]
+repository = "https://git.leyantech.com/team/kt-mixer.git"
+trusted = true
+
+[projects.kt-mixer.snapshot]
+authorizations = ["gitlab", "nexus"]
+
+# A restored sandbox can download dependencies but has no Git access: it keeps the snapshot commit.
+[projects.kt-mixer.runtime]
+authorizations = ["nexus"]
+envs = { MISE_LOG_LEVEL = "info" }
+
+[projects.mise]
+repository = "https://github.com/jdx/mise.git"
+branch = "main"
+workspace = "/home/user/workspace/mise"

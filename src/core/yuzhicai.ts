@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import PQueue from "p-queue";
+import type { BuiltTemplate } from "../backends/e2b/template.js";
 import type { Backend, Command, SandboxRef } from "../backends/types.js";
 import { BackendRegistry } from "../backends/registry.js";
-import { projectNetworkProfile, type BaseImageSpec, type Config, type ProjectSpec } from "../config/schema.js";
+import {
+  aliyunTemplateAlias, aliyunTemplateSpec, backendTemplateRef, phaseNetworkProfile,
+  type BackendSpec, type Config, type ProjectSpec,
+} from "../config/schema.js";
 import type { ConfigStore } from "../config/store.js";
 import type { AppDatabase } from "../db/database.js";
 import { createJob, updateJob } from "../db/jobs.js";
@@ -11,11 +15,11 @@ import { acquireSnapshotRestore } from "../db/snapshots.js";
 import { registerManagedSandbox, updateManagedSandbox } from "../db/sandboxes.js";
 import { JobLogger } from "../jobs/logger.js";
 import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.js";
-import { buildBaseImage as buildImage, type BaseImageBuildResult } from "../images/base.js";
-import { safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
+import { buildImage, imageBuildPlan, type ImageBuildOptions, type ImageBuildPlan, type ImageBuildResult } from "../images/base.js";
+import { resolveSecret, safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 import { PrepareEngine, type PrepareOptions } from "../prepare/engine.js";
 import { workspaceCommands } from "../prepare/commands.js";
-import { projectEnvironment, shellInitialization } from "../prepare/environment.js";
+import { phaseEnvironment, shellInitialization } from "../prepare/environment.js";
 import { SnapshotService, type GCOptions, type GCResult } from "../snapshots/service.js";
 import type { SandboxDescriptor, SnapshotDescriptor } from "./descriptors.js";
 import { ProviderError, UnsupportedCapabilityError, YuzhicaiError } from "./errors.js";
@@ -26,28 +30,31 @@ export interface YuzhicaiOptions {
   config: Config;
   store: ConfigStore;
   backend?: (id: string) => Backend;
-  snapshotsDir: string;
   jobsDir: string;
   env?: SecretEnvironment;
   signal?: AbortSignal;
-  imageBuilder?: (build: BaseImageSpec, signal: AbortSignal | undefined) => Promise<BaseImageBuildResult>;
+  imageBuilder?: (plan: ImageBuildPlan, options: ImageBuildOptions) => Promise<ImageBuildResult>;
 }
 
-export interface ProjectOptions {
-  backend?: string;
-}
-
-export interface LaunchOptions extends ProjectOptions {
+export interface LaunchOptions {
   project: string;
   ref?: string;
   network?: string;
   ifMissing?: "prepare" | "fail";
 }
 
-export interface EnvironmentHandle<TNative> {
-  descriptor: SandboxDescriptor;
-  native: TNative;
-  dispose(): Promise<void>;
+export interface BuildOptions {
+  /** Build only the image declared in [backend.image]. */
+  image?: boolean;
+  /** Build only the templates declared in [backend.template]. */
+  template?: boolean;
+  /** `false` skips the registry push regardless of `image.push`. */
+  push?: boolean;
+}
+
+export interface BuildResult {
+  image?: ImageBuildResult;
+  templates?: BuiltTemplate[];
 }
 
 export interface RunOptions extends LaunchOptions {
@@ -73,20 +80,18 @@ interface PreparedEnvironment {
   releaseRestore: () => void;
   logger: JobLogger;
   secretValues: string[];
+  /** The environment of the delivered sandbox: the runtime phase. */
   env: Record<string, string>;
 }
 
 export class Yuzhicai {
-  readonly #backend: (id: string) => Backend;
+  readonly #backendFactory: (id: string) => Backend;
   readonly #queues = new Map<string, PQueue>();
 
   constructor(private readonly options: YuzhicaiOptions) {
-    if (options.backend) {
-      this.#backend = options.backend;
-    } else {
-      const registry = new BackendRegistry(options.config, options.snapshotsDir, options.db, options.env);
-      this.#backend = (id) => registry.get(id);
-    }
+    // One registry keeps provider handles attached across calls, and reads the configuration that updates replace.
+    this.#backendFactory = options.backend
+      ?? new BackendRegistry(() => this.options.config, options.db, options.env).get;
   }
 
   get config(): Config {
@@ -95,7 +100,7 @@ export class Yuzhicai {
 
   async register(id: string, project: ProjectSpec): Promise<void> {
     this.options.config = await this.options.store.update((config) => {
-      if (config.projects[id]) throw new Error(`Project already exists: ${id}`);
+      if (config.projects[id]) throw new YuzhicaiError(`Project already exists: ${id}`, 2, `Remove it with yzc rm ${id} first.`);
       config.projects[id] = { ...project, workspace: project.workspace ?? `/workspace/${id}` };
     });
   }
@@ -106,41 +111,79 @@ export class Yuzhicai {
     });
   }
 
-  async buildBaseImage(stderr: NodeJS.WritableStream = process.stderr): Promise<BaseImageBuildResult> {
-    const build = this.options.config["base-image"];
-    if (!build) throw new YuzhicaiError("Declare [base-image] before using build --base-image", 2);
-    if (this.options.imageBuilder) return this.options.imageBuilder(build, this.options.signal);
-    return buildImage(build, this.options.signal, undefined, stderr);
-  }
-
-  async buildTemplate(backendId = this.options.config.defaults.backend) {
-    const spec = backendId && this.options.config.backends[backendId];
-    if (!backendId || !spec) {
-      throw new YuzhicaiError("Select a configured backend with --backend or defaults.backend", 2);
+  /**
+   * Build the declared image and push it to its registry, then build every declared template spec
+   * from it. An explicit template build always creates a new provider version.
+   */
+  async build(options: BuildOptions = {}, stderr: NodeJS.WritableStream = process.stderr): Promise<BuildResult> {
+    const spec = this.#backendSpec();
+    const backend = this.#backend();
+    const image = spec.image;
+    const template = typeof spec.template === "object" ? aliyunTemplateSpec(spec) : undefined;
+    if (options.image && !image) throw new YuzhicaiError("Declare [backend.image] before building an image", 2);
+    if (options.template && !template) throw new YuzhicaiError("Declare [backend.template] before building templates", 2);
+    if (!options.image && !options.template && !image && !template) {
+      throw new YuzhicaiError("Nothing to build", 2, "Declare [backend.image] or [backend.template].");
     }
-    const backend = this.#backend(backendId);
-    if (!backend.buildTemplate) throw new UnsupportedCapabilityError("This backend does not build templates.");
-    const sizes = spec.driver === "e2b" ? spec.build?.sizes : undefined;
-    if (!sizes) return { backend: backendId, ...await backend.buildTemplate(this.options.signal) };
+    const push = image !== undefined && image.push && options.push !== false;
+    // A template build in the same invocation must see the image it uses in the registry.
+    const buildsImage = image !== undefined && !options.template;
+    const buildsTemplates = template !== undefined && !options.image;
+    if (buildsImage && buildsTemplates && !push) {
+      throw new YuzhicaiError(
+        "image.push is disabled, so a template build would use an image the provider cannot pull",
+        2,
+        "Enable push, or build the image alone with --image and the templates separately with --template.",
+      );
+    }
 
-    const templates = [];
-    for (const size of sizes) templates.push(await backend.buildTemplate(this.options.signal, size));
-    return { backend: backendId, templates };
+    const result: BuildResult = {};
+    // The provider pulls the image with these credentials. Resolve them before the long image build.
+    if (buildsTemplates && spec.imageRegistry?.auth) {
+      const reference = spec.imageRegistry.auth.password;
+      try {
+        resolveSecret(reference, this.options.env);
+      } catch {
+        throw new YuzhicaiError(
+          `Missing registry credential for the template builder: ${reference}`,
+          2,
+          "Set the environment variable explicitly or load it with node --env-file.",
+        );
+      }
+    }
+    if (image && buildsImage) {
+      const buildOptions: ImageBuildOptions = {
+        stderr,
+        push,
+        ...(this.options.signal ? { signal: this.options.signal } : {}),
+      };
+      result.image = this.options.imageBuilder
+        ? await this.options.imageBuilder(imageBuildPlan(spec), buildOptions)
+        : await buildImage(imageBuildPlan(spec), buildOptions);
+    }
+    if (template && buildsTemplates) {
+      if (!backend.buildTemplate) throw new UnsupportedCapabilityError("This backend does not build templates.");
+      const templates: BuiltTemplate[] = [];
+      for (const size of template.specs ?? [aliyunTemplateAlias(template)]) {
+        templates.push(await backend.buildTemplate(this.options.signal, size));
+      }
+      result.templates = templates;
+    }
+    return result;
   }
 
-  async prepare(projectId: string, options: ProjectOptions & PrepareOptions = {}): Promise<SnapshotDescriptor> {
+  async prepare(projectId: string, options: PrepareOptions = {}): Promise<SnapshotDescriptor> {
     const project = this.#project(projectId);
-    if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${projectId}`, 2, "Enable the project in config.toml.");
-    const backendId = this.#backendId(project, options.backend);
-    const queue = this.#queue(backendId);
+    if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${projectId}`, 2, "Enable the project in runtime.toml.");
+    const queue = this.#queue(this.#backendSpec());
     const result = await queue.add(() => new PrepareEngine({
       db: this.options.db,
       config: this.options.config,
-      backend: this.#backend,
+      backend: this.#backendFactory,
       jobsDir: this.options.jobsDir,
       ...(this.options.env ? { env: this.options.env } : {}),
       ...(this.options.signal ? { signal: this.options.signal } : {}),
-    }).prepare(projectId, backendId, options.clean === undefined ? {} : { clean: options.clean }));
+    }).prepare(projectId, options));
     if (!result) throw new Error("Prepare queue completed without a result");
     return result;
   }
@@ -150,25 +193,22 @@ export class Yuzhicai {
     const tasks: Array<Promise<SnapshotDescriptor | undefined>> = [];
     for (const [projectId, project] of Object.entries(this.options.config.projects)) {
       if (!project.enabled) continue;
-      const backends = project.backends.length > 0 ? project.backends : [this.#backendId(project)];
-      for (const backend of backends) {
-        tasks.push(queue.add(() => this.prepare(projectId, {
-          backend, ...(options.clean === undefined ? {} : { clean: options.clean }),
-        })));
-      }
+      tasks.push(queue.add(() => this.prepare(projectId, { ...(options.clean === undefined ? {} : { clean: options.clean }) })));
     }
     const results = await Promise.all(tasks);
     return results.filter((result): result is SnapshotDescriptor => Boolean(result));
   }
 
-  resolve(projectId: string, options: ProjectOptions = {}): SnapshotDescriptor {
-    const backendId = this.#backendId(this.#project(projectId), options.backend);
-    return this.#snapshots().resolve(projectId, backendId);
+  resolve(projectId: string): SnapshotDescriptor {
+    this.#project(projectId);
+    this.#backendSpec();
+    return this.#snapshots().resolve(projectId);
   }
 
-  listSnapshots(projectId: string, options: ProjectOptions = {}): SnapshotDescriptor[] {
-    const backendId = options.backend ?? this.#backendId(this.#project(projectId));
-    return this.#snapshots().list(projectId, backendId);
+  listSnapshots(projectId: string): SnapshotDescriptor[] {
+    this.#project(projectId);
+    this.#backendSpec();
+    return this.#snapshots().list(projectId);
   }
 
   pin(snapshotId: string): void {
@@ -183,45 +223,12 @@ export class Yuzhicai {
     return this.#snapshots().gc(options);
   }
 
-  async launch<TNative = unknown>(options: LaunchOptions): Promise<EnvironmentHandle<TNative>> {
-    const backend = this.#backend(this.#backendId(this.#project(options.project), options.backend));
-    if (!backend.native) throw new UnsupportedCapabilityError("The selected backend does not expose an in-process native handle.");
-    const environment = await this.#initialize(options);
-    const { sandbox, descriptor, jobId, managedId, secretValues } = environment;
-    try {
-      const native = backend.native(sandbox) as TNative;
-      updateJob(this.options.db, jobId, {
-        status: "succeeded", currentStep: "launched", finishedAt: new Date().toISOString(), result: JSON.stringify(descriptor),
-      });
-      let disposed = false;
-      return {
-        descriptor,
-        native,
-        dispose: async () => {
-          if (disposed) return;
-          try {
-            await backend.destroy(sandbox);
-            updateManagedSandbox(this.options.db, managedId, { status: "destroyed" });
-            disposed = true;
-          } catch (error) {
-            updateManagedSandbox(this.options.db, managedId, { status: "orphaned" });
-            throw new ProviderError(safeErrorMessage(error, secretValues), "The sandbox may still be running; inspect it with the provider-native SDK.");
-          }
-        },
-      };
-    } catch (error) {
-      throw await this.#failInitialization(environment, error);
-    } finally {
-      environment.releaseRestore();
-    }
-  }
-
   async run(options: RunOptions): Promise<RunResult> {
     if (options.command.length === 0) throw new YuzhicaiError("A foreground command is required", 2, "Append -- <command> [args...], or use --detach on a supported backend.");
-    const project = this.#project(options.project);
-    const backend = this.#backend(this.#backendId(project, options.backend));
+    this.#project(options.project);
+    const backend = this.#backend();
     if (options.pty && backend.capabilities().pty !== true) {
-      throw new UnsupportedCapabilityError("The selected backend does not support PTY execution", "Run a non-interactive command or choose a backend with PTY support.");
+      throw new UnsupportedCapabilityError("The selected backend does not support PTY execution", "Pass --no-pty to run without a pseudo-terminal.");
     }
     const environment = await this.#initialize(options);
     const { descriptor, jobId, lease } = environment;
@@ -263,17 +270,17 @@ export class Yuzhicai {
   }
 
   async detach(options: LaunchOptions): Promise<SandboxDescriptor> {
-    const project = this.#project(options.project);
-    const backendId = this.#backendId(project, options.backend);
-    const capabilities = this.#backend(backendId).capabilities();
+    this.#project(options.project);
+    const provider = this.#backendSpec().provider;
+    const capabilities = this.#backend().capabilities();
     const supported = capabilities.detachedSandbox === true
       && capabilities.sandboxLifetimeIndependentOfClient === true
       && capabilities.sandboxReconnection === true
       && capabilities.nativeHttpEgressHeaderReplacement === true;
     if (!supported) {
       throw new UnsupportedCapabilityError(
-        `Backend ${backendId} does not support detached sandboxes with external access and persistent network authentication`,
-        "Use yzc run <project> -- <command> or the in-process launch API; choose a detached-capable backend only if needed.",
+        `Backend ${provider} does not support detached sandboxes with external access and persistent network authentication`,
+        "Use yzc run <project> -- <command> instead; choose a detached-capable backend only if needed.",
       );
     }
     const environment = await this.#initialize(options);
@@ -289,24 +296,36 @@ export class Yuzhicai {
   }
 
   recover(): Promise<RecoveryResult> {
-    return recoverResources({ db: this.options.db, backend: this.#backend });
+    return recoverResources({ db: this.options.db, backend: this.#backendFactory });
   }
 
+  /**
+   * Restore a snapshot into a sandbox that is ready to hand over:
+   *
+   * 1. Restore with the snapshot-phase access and update Git to the latest branch, or the requested ref.
+   * 2. Run `mise install` and `mise run prepare` again with the same access.
+   * 3. Remove every credential and apply only what the runtime phase selects.
+   * 4. Deliver the sandbox.
+   */
   async #initialize(options: LaunchOptions): Promise<PreparedEnvironment> {
     const project = this.#project(options.project);
-    const backendId = this.#backendId(project, options.backend);
-    if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${options.project}`, 2, "Enable the project in config.toml.");
-    const profile = projectNetworkProfile(this.options.config, options.project, options.network);
-    const network = resolveNetworkProfile(profile, this.options.env);
-    const env = projectEnvironment(this.options.config, options.project, network);
-    const secretValues = networkSecretValues(network);
-    const backend = this.#backend(backendId);
+    const spec = this.#backendSpec();
+    const backend = this.#backend();
+    if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${options.project}`, 2, "Enable the project in runtime.toml.");
+    // Both phases are validated before any provider call or secret resolution.
+    const snapshotPolicy = phaseNetworkProfile(this.options.config, options.project, "snapshot");
+    const runtimePolicy = phaseNetworkProfile(this.options.config, options.project, "runtime", options.network);
+    const snapshotNetwork = resolveNetworkProfile(snapshotPolicy, this.options.env);
+    const snapshotEnv = phaseEnvironment(this.options.config, options.project, "snapshot", snapshotNetwork);
+    const runtimeNetwork = resolveNetworkProfile(runtimePolicy, this.options.env);
+    const runtimeEnv = phaseEnvironment(this.options.config, options.project, "runtime", runtimeNetwork);
+    const secretValues = [...networkSecretValues(snapshotNetwork), ...networkSecretValues(runtimeNetwork)];
     let snapshot: SnapshotDescriptor;
     try {
-      snapshot = this.#snapshots().resolve(options.project, backendId);
+      snapshot = this.#snapshots().resolve(options.project);
     } catch (error) {
       if (options.ifMissing === "fail" || !(error instanceof YuzhicaiError)) throw error;
-      snapshot = await this.prepare(options.project, { backend: backendId });
+      snapshot = await this.prepare(options.project);
     }
 
     const jobId = randomUUID();
@@ -327,29 +346,34 @@ export class Yuzhicai {
     try {
       const now = new Date().toISOString();
       createJob(this.options.db, {
-        id: jobId, type: "run", projectId: options.project, backendId, status: "running", currentStep: "restore",
+        id: jobId, type: "run", projectId: options.project, backendId: spec.provider, status: "running", currentStep: "restore",
         attempt: 1, createdAt: now, startedAt: now, finishedAt: null, error: null, result: null,
       });
       jobCreated = true;
       const logger = new JobLogger(this.options.jobsDir, jobId, secretValues);
       sandbox = await backend.restore({ ref: snapshot.snapshotRef }, {
-        network, env, sessionLabel: `yzc-run-${jobId}`,
+        network: snapshotNetwork, env: snapshotEnv, sessionLabel: `yzc-run-${jobId}`,
         ...(this.options.signal ? { signal: this.options.signal } : {}),
       });
       managedId = registerManagedSandbox(this.options.db, {
-        id: randomUUID(), backendId, providerSandboxRef: sandbox.id, jobId, status: "preparing",
+        id: randomUUID(), backendId: spec.provider, providerSandboxRef: sandbox.id, jobId, status: "preparing",
         createdAt: new Date().toISOString(), expiresAt: null,
         metadata: JSON.stringify({ snapshotId: snapshot.id, snapshotRef: snapshot.snapshotRef }),
       }).id;
-      for (const command of workspaceCommands(project, { clone: false, ...(options.ref ? { ref: options.ref } : {}) }, this.options.config.backends[backendId]!.driver === "e2b" && secretValues.length > 0)) {
-        await this.#executeRun(backend, sandbox, { ...command, env }, jobId, lease, logger);
+      // 1–2. Git and mise run with the access the snapshot was prepared with.
+      for (const command of workspaceCommands(project, { clone: false, ...(options.ref ? { ref: options.ref } : {}) }, networkSecretValues(snapshotNetwork).length > 0)) {
+        await this.#executeRun(backend, sandbox, { ...command, env: snapshotEnv }, jobId, lease, logger);
       }
-      await this.#executeRun(backend, sandbox, shellInitialization(project, env), jobId, lease, logger);
+      // 3. Nothing the snapshot phase used survives into the delivered sandbox.
+      await this.#recordStep("apply runtime authorizations", jobId, lease, logger);
+      await backend.applyNetwork(sandbox, runtimeNetwork, this.options.signal);
+      // 4. Deliver with the runtime environment.
+      await this.#executeRun(backend, sandbox, shellInitialization(project, runtimeEnv), jobId, lease, logger);
       const commitResult = await this.#executeRun(backend, sandbox, {
-        argv: ["git", "rev-parse", "HEAD"], cwd: project.workspace!, env,
+        argv: ["git", "rev-parse", "HEAD"], cwd: project.workspace!, env: runtimeEnv,
       }, jobId, lease, logger);
       const descriptor: SandboxDescriptor = {
-        project: options.project, backend: backendId, driver: this.options.config.backends[backendId]!.driver,
+        project: options.project, backend: spec.provider, driver: "e2b",
         sandboxId: sandbox.id, snapshotRef: snapshot.snapshotRef, workspace: project.workspace!,
         commit: commitResult.stdout.trim(), expiresAt: null,
       };
@@ -359,7 +383,7 @@ export class Yuzhicai {
       }).immediate(managedId);
       initialized = true;
       return {
-        backend, sandbox, descriptor, jobId, managedId, lease, releaseRestore, logger, secretValues, env,
+        backend, sandbox, descriptor, jobId, managedId, lease, releaseRestore, logger, secretValues, env: runtimeEnv,
       };
     } catch (error) {
       const message = safeErrorMessage(error, secretValues);
@@ -373,38 +397,28 @@ export class Yuzhicai {
     }
   }
 
-  async #failInitialization(environment: PreparedEnvironment, error: unknown): Promise<YuzhicaiError> {
-    const message = safeErrorMessage(error, environment.secretValues);
-    await environment.backend.destroy(environment.sandbox).catch(() => undefined);
-    updateManagedSandbox(this.options.db, environment.managedId, { status: "destroyed" });
-    updateJob(this.options.db, environment.jobId, {
-      status: "failed", finishedAt: new Date().toISOString(), error: message,
-    });
-    if (error instanceof YuzhicaiError) return new YuzhicaiError(message, error.exitCode, error.fix);
-    return new ProviderError(message);
-  }
-
   #project(id: string): ProjectSpec {
     const project = this.options.config.projects[id];
-    if (!project) throw new YuzhicaiError(`Unknown project: ${id}`, 2, "Add the project with yzc add or define it in config.toml.");
+    if (!project) throw new YuzhicaiError(`Unknown project: ${id}`, 2, "Add the project with yzc add or define it in runtime.toml.");
     return project;
   }
 
-  #backendId(project: ProjectSpec, requested?: string): string {
-    const backend = requested ?? project.backends[0] ?? this.options.config.defaults.backend;
-    if (!backend) throw new YuzhicaiError("No backend selected", 2, "Set defaults.backend or pass --backend.");
-    if (requested && project.backends.length > 0 && !project.backends.includes(requested)) {
-      throw new YuzhicaiError(`Project is not bound to backend: ${requested}`, 2, "Choose a backend listed in the project configuration.");
-    }
-    if (!this.options.config.backends[backend]) throw new YuzhicaiError(`Unknown backend: ${backend}`, 2);
-    return backend;
+  #backendSpec(): BackendSpec {
+    const spec = this.options.config.backend;
+    if (!spec) throw new YuzhicaiError("No [backend] is configured", 2, "Declare [backend] in config.toml.");
+    return spec;
   }
 
-  #queue(backendId: string): PQueue {
-    const existing = this.#queues.get(backendId);
+  #backend(): Backend {
+    const spec = this.#backendSpec();
+    return this.#backendFactory(spec.provider);
+  }
+
+  #queue(spec: BackendSpec): PQueue {
+    const existing = this.#queues.get(spec.provider);
     if (existing) return existing;
-    const queue = new PQueue({ concurrency: this.options.config.backends[backendId]!.concurrency });
-    this.#queues.set(backendId, queue);
+    const queue = new PQueue({ concurrency: spec.concurrency });
+    this.#queues.set(spec.provider, queue);
     return queue;
   }
 
@@ -412,8 +426,15 @@ export class Yuzhicai {
     return new SnapshotService({
       db: this.options.db,
       config: this.options.config,
-      backend: this.#backend,
+      backend: this.#backendFactory,
     });
+  }
+
+  async #recordStep(step: string, jobId: string, lease: LeaseInput, logger: JobLogger): Promise<void> {
+    if (this.options.signal?.aborted) throw new YuzhicaiError("Run cancelled", 130, "Retry when ready.");
+    updateJob(this.options.db, jobId, { currentStep: step });
+    if (!renewLease(this.options.db, lease)) throw new Error("Restore lease lost");
+    await logger.step(step);
   }
 
   async #executeRun(backend: Backend, sandbox: SandboxRef, command: Command, jobId: string, lease: LeaseInput, logger: JobLogger) {
@@ -427,11 +448,7 @@ export class Yuzhicai {
   }
 
   async #executeCommand(backend: Backend, sandbox: SandboxRef, command: Command, jobId: string, lease: LeaseInput, logger: JobLogger) {
-    if (this.options.signal?.aborted) throw new YuzhicaiError("Run cancelled", 130, "Retry when ready.");
-    const step = command.label ?? command.argv.join(" ");
-    updateJob(this.options.db, jobId, { currentStep: step });
-    if (!renewLease(this.options.db, lease)) throw new Error("Restore lease lost");
-    await logger.step(step);
+    await this.#recordStep(command.label ?? command.argv.join(" "), jobId, lease, logger);
     const result = await backend.exec(sandbox, {
       ...command,
       ...(this.options.signal ? { signal: this.options.signal } : {}),

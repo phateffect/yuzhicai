@@ -1,15 +1,29 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { AliyunE2BDriver } from "../../src/backends/e2b/aliyun.js";
+import type { AliyunBackendSpec } from "../../src/config/schema.js";
 import type { SandboxRef, SnapshotRef } from "../../src/backends/types.js";
+
+/** An existing template consumes only its ID; the endpoint must still match the region. */
+function aliyunBackend(template: string, timeoutMs: number): AliyunBackendSpec {
+  return {
+    provider: "aliyun",
+    region: process.env.YZC_ALIYUN_REGION ?? "cn-beijing",
+    teamId: process.env.YZC_ALIYUN_TEAM_ID ?? "unspecified",
+    apiKey: "env:E2B_API_KEY",
+    aliyunAccessKeyId: "env:ALIBABA_CLOUD_ACCESS_KEY_ID",
+    aliyunAccessKeySecret: "env:ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+    concurrency: 1,
+    timeoutMs,
+    template,
+  };
+}
 
 describe.skipIf(process.env.YZC_RUN_ALIYUN_CONTRACT !== "1")("real Aliyun E2B snapshot contract", () => {
   it("creates, checkpoints, restores independently and cleans up", async () => {
     const template = process.env.YZC_ALIYUN_TEMPLATE;
     if (!template) throw new Error("Set YZC_ALIYUN_TEMPLATE to a Snapshot-enabled template with git and mise.");
-    const driver = new AliyunE2BDriver({
-      driver: "e2b", provider: "aliyun", template, concurrency: 1, apiKey: "env:E2B_API_KEY", timeoutMs: 180_000,
-    });
+    const driver = new AliyunE2BDriver(aliyunBackend(template, 180_000));
     const options = { network: { denied: [], headers: {}, paths: {} } };
     const sandboxes: SandboxRef[] = [];
     let snapshot: SnapshotRef | undefined;

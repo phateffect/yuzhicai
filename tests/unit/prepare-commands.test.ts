@@ -3,16 +3,19 @@ import { mkdtemp, mkdir, readFile, rm, writeFile, chmod } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { ProjectSpec } from "../../src/config/schema.js";
 import { cloneCommand, fetchCommand, hostsInitialization, miseCommands, resetCommand } from "../../src/prepare/commands.js";
 import { shellInitialization } from "../../src/prepare/environment.js";
 
-const project = {
+const noAuthorizations = { authorizations: [], envs: {} };
+const project: ProjectSpec = {
   repository: "https://example.test/team/app.git",
   branch: "feature/a;echo-not-executed",
   workspace: "/workspace/app",
-  backends: ["local"],
   enabled: true,
   trusted: true,
+  snapshot: noAuthorizations,
+  runtime: noAuthorizations,
 };
 
 describe("prepare commands", () => {

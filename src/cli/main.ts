@@ -5,6 +5,7 @@ import type { Config } from "../config/schema.js";
 import type { ConfigStore } from "../config/store.js";
 import type { Yuzhicai } from "../core/yuzhicai.js";
 import type { AppDatabase } from "../db/database.js";
+import type { SecretEnvironment } from "../network/secrets.js";
 import { runCli } from "./program.js";
 
 export interface CliRuntime {
@@ -13,6 +14,8 @@ export interface CliRuntime {
   config: Config;
   db: AppDatabase;
   core: Yuzhicai;
+  /** Defaults to the process environment. */
+  env?: SecretEnvironment;
 }
 
 export interface RuntimeFactoryOptions {

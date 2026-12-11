@@ -1,12 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AliyunTemplateBuilder, readTemplateCredentials, readTemplateRegistryAuth, templateFingerprint, templateRequest } from "../../src/backends/e2b/template.js";
-import { parseConfig, type AliyunTemplateSpec } from "../../src/config/schema.js";
+import { aliyunTemplateSpec, parseConfig, type AliyunBackendSpec, type AliyunTemplateSpec } from "../../src/config/schema.js";
 import { createDatabase } from "../../src/db/database.js";
 
 const build: AliyunTemplateSpec = {
-  region: "cn-beijing", teamId: "team-test", cpu: 2, memoryGiB: 8, diskGiB: 15, buildTimeoutMs: 1_200_000,
-  internetAccess: true, vpc: { id: "vpc-a", vSwitchIds: ["vsw-a"], securityGroupId: "sg-a" },
+  region: "cn-beijing", teamId: "team-test",
+  accessKeyId: "env:ALIBABA_CLOUD_ACCESS_KEY_ID", accessKeySecret: "env:ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+  cpu: 2, memoryGiB: 8, diskGiB: 15, buildTimeoutMs: 1_200_000,
+  internetAccess: true, vpcId: "vpc-a", vSwitchIds: ["vsw-a"], securityGroupId: "sg-a",
 };
+
+function declaration(template: Record<string, unknown>, extra: Record<string, unknown> = {}): AliyunTemplateSpec {
+  const backend = parseConfig({
+    backend: { provider: "aliyun", region: "cn-beijing", teamId: "team-test", template, ...extra },
+  }).backend as AliyunBackendSpec;
+  const spec = aliyunTemplateSpec(backend);
+  if (!spec) throw new Error("Expected a managed template");
+  return spec;
+}
 
 const databases: ReturnType<typeof createDatabase>[] = [];
 afterEach(() => {
@@ -15,37 +26,30 @@ afterEach(() => {
 });
 
 describe("Aliyun managed templates", () => {
-  it("requires an explicit AccessKey pair and accepts an optional STS token", () => {
-    expect(() => readTemplateCredentials({ E2B_API_KEY: "fixture" })).toThrow(
-      /ALIBABA_CLOUD_ACCESS_KEY_ID.*ALIBABA_CLOUD_ACCESS_KEY_SECRET/,
-    );
-    expect(() => readTemplateCredentials({ ALIBABA_CLOUD_ACCESS_KEY_ID: "fixture-id" })).toThrow(
-      /ALIBABA_CLOUD_ACCESS_KEY_SECRET/,
-    );
-    expect(readTemplateCredentials({
+  it("requires an explicit AccessKey pair and accepts an optional STS token or a literal ID", () => {
+    const missing = "Missing Aliyun template build credential";
+    expect(() => readTemplateCredentials(build, { E2B_API_KEY: "fixture" })).toThrow(`${missing}: env:ALIBABA_CLOUD_ACCESS_KEY_ID`);
+    expect(() => readTemplateCredentials(build, { ALIBABA_CLOUD_ACCESS_KEY_ID: "fixture-id" })).toThrow(`${missing}: env:ALIBABA_CLOUD_ACCESS_KEY_SECRET`);
+    expect(readTemplateCredentials(build, {
       ALIBABA_CLOUD_ACCESS_KEY_ID: "fixture-id",
       ALIBABA_CLOUD_ACCESS_KEY_SECRET: "fixture-secret",
       ALIBABA_CLOUD_SECURITY_TOKEN: "fixture-token",
     })).toEqual({ accessKeyId: "fixture-id", accessKeySecret: "fixture-secret", securityToken: "fixture-token" });
+    expect(readTemplateCredentials({ ...build, accessKeyId: "LTAI5tLiteralId" }, { ALIBABA_CLOUD_ACCESS_KEY_SECRET: "fixture-secret" }))
+      .toEqual({ accessKeyId: "LTAI5tLiteralId", accessKeySecret: "fixture-secret" });
   });
 
   it("defaults the template build timeout and accepts a positive override", () => {
-    const declaration = { region: "cn-beijing", teamId: "team-test", cpu: 1, memoryGiB: 1 };
-    expect(parseConfig({ backends: { cloud: {
-      driver: "e2b", provider: "aliyun", build: declaration,
-    } } }).backends.cloud).toMatchObject({ build: { buildTimeoutMs: 1_200_000 } });
-    expect(parseConfig({ backends: { cloud: {
-      driver: "e2b", provider: "aliyun", build: { ...declaration, buildTimeoutMs: 5000 },
-    } } }).backends.cloud).toMatchObject({ build: { buildTimeoutMs: 5000 } });
-    expect(() => parseConfig({ backends: { cloud: {
-      driver: "e2b", provider: "aliyun", build: { ...declaration, buildTimeoutMs: 0 },
-    } } })).toThrow();
+    const single = { cpu: 1, memoryGiB: 1 };
+    expect(declaration(single)).toMatchObject({ buildTimeoutMs: 1_200_000, cpu: 1, memoryGiB: 1, region: "cn-beijing", teamId: "team-test" });
+    expect(declaration({ ...single, buildTimeoutMs: 5000 })).toMatchObject({ buildTimeoutMs: 5000 });
+    expect(() => declaration({ ...single, buildTimeoutMs: 0 })).toThrow();
   });
 
   it("derives the alias and builds a Gen2 template with resources, VPC and tool steps", () => {
-    expect(parseConfig({
-      backends: { cloud: { driver: "e2b", provider: "aliyun", build } },
-    }).backends.cloud?.template).toBe("2c8g");
+    expect(aliyunTemplateSpec(parseConfig({
+      backend: { provider: "aliyun", region: "cn-beijing", teamId: "team-test", template: { specs: ["2c8g"] } },
+    }).backend as AliyunBackendSpec)).toMatchObject({ cpu: 2, memoryGiB: 8, specs: ["2c8g"] });
     expect(templateRequest(build, "yuzhi-2c8g-20261208-1")).toMatchObject({
       teamID: "team-test", name: "yuzhi-2c8g-20261208-1", runtimeConfig: {
         cpu: 2, memorySize: 8192, diskSize: 15360,
@@ -69,14 +73,11 @@ describe("Aliyun managed templates", () => {
 
   it("uses a prebuilt private OCI image without repeating tool installation", () => {
     const image = "registry-vpc.example.test/team/yuzhicai:1.8.0";
-    const configured = parseConfig({
-      backends: { cloud: { driver: "e2b", provider: "aliyun", build: {
-        ...build, image, prebuilt: true,
-        registryAuth: { username: "reader", password: "env:REGISTRY_PASSWORD" },
-      } } },
-    }).backends.cloud;
-    if (configured?.driver !== "e2b" || !configured.build) throw new Error("Expected managed E2B");
-    const prebuilt = configured.build;
+    const prebuilt = declaration({ specs: ["2c8g"], vpcId: "vpc-a", vSwitchIds: ["vsw-a"], securityGroupId: "sg-a" }, {
+      image: { tag: image, extraMiseTools: ["pi@latest"] },
+      imageRegistry: { auth: { username: "reader", password: "env:REGISTRY_PASSWORD" } },
+    });
+    expect(prebuilt).toMatchObject({ image, registryAuth: { username: "reader", password: "env:REGISTRY_PASSWORD" } });
     const request = templateRequest(prebuilt, "yuzhi-2c8g-20261209-1");
     expect(request.runtimeConfig.sandboxConfig).toMatchObject({
       image, registryType: "oci",
@@ -87,32 +88,34 @@ describe("Aliyun managed templates", () => {
     expect(readTemplateRegistryAuth(prebuilt, { REGISTRY_PASSWORD: "registry-secret" })).toEqual({
       userName: "reader", password: "registry-secret",
     });
-    expect(() => readTemplateRegistryAuth(prebuilt, {})).toThrow(/REGISTRY_PASSWORD/);
-    expect(templateRequest({ ...build, image }, "custom-image-default").runtimeConfig.sandboxConfig.steps)
+    const { registryAuth: _registryAuth, ...anonymous } = prebuilt;
+    expect(readTemplateRegistryAuth(anonymous, { REGISTRY_PASSWORD: "registry-secret" })).toBeUndefined();
+    expect(() => readTemplateRegistryAuth(prebuilt, {})).toThrow("Missing Aliyun template build credential: env:REGISTRY_PASSWORD");
+
+    // template.image overrides the built image; without a VPC there is no registry network to bind.
+    const publicImage = declaration({ cpu: 1, memoryGiB: 1, image }, {});
+    expect(publicImage.image).toBe(image);
+    expect(templateRequest(publicImage, "custom-image-public").runtimeConfig.sandboxConfig).toMatchObject({
+      image, registryType: "oci", steps: [{ type: "USER", args: ["user"] }],
+    });
+    expect(templateRequest(publicImage, "custom-image-public").runtimeConfig.sandboxConfig).not.toHaveProperty("registryConfig");
+    expect(templateRequest(declaration({ specs: ["2c8g"] }), "official-image").runtimeConfig.sandboxConfig.steps)
       .toEqual(expect.arrayContaining([expect.objectContaining({ type: "RUN" })]));
-    expect(() => parseConfig({
-      backends: { cloud: { driver: "e2b", provider: "aliyun", build: { ...build, prebuilt: true } } },
-    })).toThrow(/prebuilt.*image/);
+    // Credentials never take part in reuse: the fingerprint ignores the registry password reference.
+    expect(templateFingerprint(prebuilt)).toBe(templateFingerprint({ ...anonymous, accessKeySecret: "env:OTHER" }));
+    expect(templateFingerprint(prebuilt)).not.toBe(templateFingerprint({ ...prebuilt, image: "registry-vpc.example.test/team/yuzhicai:1.8.0-1" }));
   });
 
   it("uses the requested size and passes literal build environment to the tool step", async () => {
     const db = createDatabase(":memory:");
     databases.push(db);
-    const cfg = parseConfig({
-      backends: { cloud: { driver: "e2b", provider: "aliyun", build: {
-        region: "cn-beijing", teamId: "team-test", sizes: ["1c1g", "1c2g"],
-        env: { MISE_LOG_LEVEL: "debug", EXAMPLE: "one'two $HOME" },
-      } } },
-    });
-    const backend = cfg.backends.cloud;
-    if (backend?.driver !== "e2b" || !backend.build) throw new Error("Expected managed E2B");
-    expect(backend.template).toBe("1c1g");
+    const spec = declaration({ specs: ["1c1g", "1c2g"], env: { MISE_LOG_LEVEL: "debug", EXAMPLE: "one'two $HOME" } });
     const api = {
       list: vi.fn().mockResolvedValue([]),
       create: vi.fn().mockResolvedValueOnce("tmpl-small").mockResolvedValueOnce("tmpl-large"),
       status: vi.fn().mockResolvedValue({ state: "ready" }),
     };
-    const service = new AliyunTemplateBuilder(db, backend.build, () => api);
+    const service = new AliyunTemplateBuilder(db, spec, () => api);
     await expect(service.ensure()).resolves.toEqual({ alias: "1c1g", templateId: "tmpl-small" });
     await expect(service.ensure(undefined, "1c2g")).resolves.toEqual({ alias: "1c2g", templateId: "tmpl-large" });
     const larger = api.create.mock.calls[1]![0];
@@ -236,7 +239,7 @@ describe("Aliyun managed templates", () => {
     };
     const service = new AliyunTemplateBuilder(db, build, () => api);
     await expect(service.ensure()).resolves.toMatchObject({ templateId: "tmpl-old" });
-    const changed = new AliyunTemplateBuilder(db, { ...build, vpc: { ...build.vpc!, id: "vpc-other" } }, () => api);
+    const changed = new AliyunTemplateBuilder(db, { ...build, vpcId: "vpc-other" }, () => api);
     await expect(changed.ensure()).rejects.toThrow(/tmpl-failed/);
     await expect(service.ensure()).resolves.toMatchObject({ templateId: "tmpl-old" });
     await expect(changed.ensure()).resolves.toMatchObject({ templateId: "tmpl-new" });

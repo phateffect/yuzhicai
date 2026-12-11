@@ -13,7 +13,6 @@ export interface BackendCapabilities {
   detachedSandbox: boolean | null;
   pty: boolean;
   snapshotExternalAccess: boolean | null;
-  snapshotTerminatesSource: boolean;
 }
 
 export interface SandboxOptions {
@@ -67,11 +66,10 @@ export interface Backend {
   buildTemplate?(signal?: AbortSignal, size?: string): Promise<{ alias: string; templateId: string }>;
   create(template: string, options: SandboxOptions): Promise<SandboxRef>;
   restore(snapshot: SnapshotRef, options: SandboxOptions): Promise<SandboxRef>;
+  /** Replace the egress host rules and credentials of a live sandbox with the resolved profile. */
+  applyNetwork(sandbox: SandboxRef, network: ResolvedNetworkProfile, signal?: AbortSignal): Promise<void>;
   exec(sandbox: SandboxRef, command: Command): Promise<ExecResult>;
-  native?(sandbox: SandboxRef): unknown;
   snapshot(sandbox: SandboxRef, id: string, name?: string): Promise<SavedSnapshot>;
-  pendingSnapshotRef?(id: string): string;
-  listOrphanSnapshots?(trackedRefs: ReadonlySet<string>, olderThan: number): Promise<string[]>;
   destroy(sandbox: SandboxRef): Promise<void>;
   deleteSnapshot(snapshot: SnapshotRef): Promise<void>;
 }

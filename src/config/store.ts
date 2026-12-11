@@ -1,59 +1,84 @@
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { parse, stringify } from "smol-toml";
-import { parseConfig, type Config } from "./schema.js";
+import { configurationFiles } from "./paths.js";
+import {
+  authorizationsFileSchema, configFileSchema, parseConfigSources, runtimeFileSchema,
+  type Config, type ConfigSources,
+} from "./schema.js";
 
-function declarations(config: Config) {
-  const backends = Object.fromEntries(Object.entries(config.backends).map(([id, backend]) => {
-    if (backend.driver !== "e2b" || !backend.build) return [id, backend];
-    const { template: _alias, build, ...declaration } = backend;
-    if (!build.sizes) return [id, { ...declaration, build }];
-    const { cpu: _cpu, memoryGiB: _memory, ...batch } = build;
-    return [id, { ...declaration, build: batch }];
-  }));
-  return { ...config, backends };
+/** Split the validated configuration into the three documents that store it. */
+export function configSources(config: Config): Required<ConfigSources> {
+  return {
+    config: { backend: config.backend, defaults: config.defaults, "network-profiles": config["network-profiles"] },
+    authorizations: { authorizations: config.authorizations },
+    runtime: { projects: config.projects },
+  };
 }
 
 export class ConfigStore {
   #queue: Promise<void> = Promise.resolve();
+  readonly authorizationsFile: string;
+  readonly runtimeFile: string;
 
-  constructor(readonly configFile: string) {}
+  constructor(readonly configFile: string) {
+    ({ authorizationsFile: this.authorizationsFile, runtimeFile: this.runtimeFile } = configurationFiles(configFile));
+  }
 
   async load(): Promise<Config> {
-    try {
-      const source = await readFile(this.configFile, "utf8");
-      return parseConfig(parse(source, { unsafeKeyBehaviour: "throw" }));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return parseConfig({});
-      throw error;
-    }
+    return (await this.#read()).config;
   }
 
   update(mutator: (config: Config) => void | Promise<void>): Promise<Config> {
     const operation = this.#queue.then(async () => {
-      const current = await this.load();
+      const { config: current, sources } = await this.#read();
       const draft = structuredClone(current);
       await mutator(draft);
-      const config = parseConfig(declarations(draft));
-      await this.#write(config);
+      const config = parseConfigSources(configSources(draft));
+      const updated = configSources(config);
+      for (const [file, schema, source, value] of [
+        [this.configFile, configFileSchema, sources.config, updated.config],
+        [this.authorizationsFile, authorizationsFileSchema, sources.authorizations, updated.authorizations],
+        [this.runtimeFile, runtimeFileSchema, sources.runtime, updated.runtime],
+      ] as const) {
+        // Write only a document whose content changed; an absent file stays absent when it has nothing to declare.
+        if (stringify(schema.parse(value)) !== stringify(schema.parse(source))) await this.#write(file, stringify(value));
+      }
       return config;
     });
     this.#queue = operation.then(() => undefined, () => undefined);
     return operation;
   }
 
-  async #write(config: Config): Promise<void> {
-    const directory = dirname(this.configFile);
+  async #read(): Promise<{ config: Config; sources: Required<ConfigSources> }> {
+    const source = async (file: string): Promise<unknown> => {
+      try {
+        return parse(await readFile(file, "utf8"), { unsafeKeyBehaviour: "throw" });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+        throw error;
+      }
+    };
+    const sources = {
+      config: await source(this.configFile),
+      authorizations: await source(this.authorizationsFile),
+      runtime: await source(this.runtimeFile),
+    };
+    return { config: parseConfigSources(sources), sources };
+  }
+
+  async #write(file: string, contents: string): Promise<void> {
+    const directory = dirname(file);
     await mkdir(directory, { recursive: true, mode: 0o700 });
-    const temporary = join(directory, `.config.${process.pid}.${crypto.randomUUID()}.tmp`);
+    const temporary = join(directory, `.${basename(file)}.${process.pid}.${crypto.randomUUID()}.tmp`);
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
       handle = await open(temporary, "wx", 0o600);
-      await handle.writeFile(stringify(declarations(config)), "utf8");
+      await handle.writeFile(contents, "utf8");
       await handle.sync();
       await handle.close();
       handle = undefined;
-      await rename(temporary, this.configFile);
+      await rename(temporary, file);
       const directoryHandle = await open(directory, "r");
       await directoryHandle.sync();
       await directoryHandle.close();

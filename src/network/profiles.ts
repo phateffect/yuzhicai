@@ -1,23 +1,27 @@
-import { authorizationHeaderName, type Authorization, type NetworkProfile } from "../config/schema.js";
+import {
+  authorizationHeaderName,
+  authorizationSecretReference,
+  type EffectiveNetworkProfile,
+  type NetworkProfile,
+} from "../config/schema.js";
 import { resolveSecret, type SecretEnvironment } from "./secrets.js";
 
-export type ResolvedNetworkProfile = Omit<NetworkProfile, "authorization"> & {
+/** Host rules with every credential resolved on the host. Real values must stay in the control plane and egress proxy. */
+export type ResolvedNetworkProfile = Omit<EffectiveNetworkProfile, "authorization"> & {
+  headers: Record<string, Record<string, string>>;
   secretValues?: string[];
 };
 
-export function resolveNetworkProfile(profile: NetworkProfile, env?: SecretEnvironment): ResolvedNetworkProfile {
+export function resolveNetworkProfile(profile: EffectiveNetworkProfile, env?: SecretEnvironment): ResolvedNetworkProfile {
   const { authorization, ...policy } = profile;
-  const headers = Object.fromEntries(Object.entries(profile.headers).map(([host, headers]) => [
-    host,
-    Object.fromEntries(Object.entries(headers).map(([header, reference]) => [header, resolveSecret(reference, env)])),
-  ]));
+  const headers: Record<string, Record<string, string>> = {};
   const secretValues: string[] = [];
 
   for (const entry of authorization ?? []) {
     const secret = resolveSecret(authorizationSecretReference(entry), env);
     let value = secret;
     if (entry.type !== "header") {
-      const username = entry.type === "basic_auth" ? entry.args[0] : gitTokenUsernames[entry.type];
+      const username = entry.type === "basic_auth" ? entry.args.userName : gitTokenUsernames[entry.type];
       const encoded = Buffer.from(`${username}:${secret}`).toString("base64");
       secretValues.push(secret, encoded);
       value = `Basic ${encoded}`;
@@ -32,19 +36,6 @@ export function networkSecretValues(profile: ResolvedNetworkProfile): string[] {
 }
 
 const gitTokenUsernames = { gitlab: "oauth2", github: "x-access-token" };
-
-export function authorizationSecretReference(authorization: Authorization): string {
-  return authorization.type === "basic_auth" || authorization.type === "header" ? authorization.args[1] : authorization.args[0];
-}
-
-export function networkSecretReferences(profile: NetworkProfile): Array<{ host: string; header: string; reference: string }> {
-  const headers = Object.entries(profile.headers).flatMap(([host, entries]) =>
-    Object.entries(entries).map(([header, reference]) => ({ host, header, reference })));
-  for (const entry of profile.authorization ?? []) {
-    headers.push({ host: entry.host, header: authorizationHeaderName(entry), reference: authorizationSecretReference(entry) });
-  }
-  return headers;
-}
 
 export function requestHost(request: Request): string {
   return new URL(request.url).hostname.toLowerCase();

@@ -1,0 +1,54 @@
+# Backend and prepare behaviour. authorizations.toml and runtime.toml sit beside this file.
+[backend]
+provider = "aliyun"
+region = "cn-beijing"
+teamId = "replace-with-team-id"
+apiKey = "env:E2B_API_KEY"
+aliyunAccessKeyId = "env:ALIBABA_CLOUD_ACCESS_KEY_ID"
+aliyunAccessKeySecret = "env:ALIBABA_CLOUD_ACCESS_KEY_SECRET"
+concurrency = 3
+timeoutMs = 1800000
+
+# Optional. yzc build confirms the engine is logged in to the tag's registry, builds with the
+# built-in images/aliyun/Dockerfile, installs these mise tools, tags the result and pushes it.
+# Every template spec uses the pushed image.
+[backend.image]
+tag = "leyan-aipaas-registry-vpc.cn-beijing.cr.aliyuncs.com/aipaas/yuzhicai:1.8.0"
+extraMiseTools = ["pi@latest"]
+# push = true
+# baseImage = "fc-e2b-registry.cn-beijing.cr.aliyuncs.com/runtime/base:v0.0.52"
+# engine = "docker"
+# proxy = "http://proxy.example.com:1080"
+# noProxy = "localhost,127.0.0.1"
+
+# Credentials the provider's builder uses to pull this image while a template is built.
+# The local engine pushes with your own `docker login` or `podman login`; yzc never handles that password.
+[backend.imageRegistry.auth]
+username = "reader"
+password = "env:REGISTRY_PASSWORD"
+
+# Managed templates. yzc build creates one version per spec; prepare uses the first.
+# To use an existing template instead, delete this table and set template = "<template-id>" above.
+[backend.template]
+specs = ["2c8g", "1c2g"]
+diskGiB = 15
+# buildTimeoutMs = 1200000
+# internetAccess = true
+# For a VPC template, uncomment these three keys.
+# vpcId = "vpc-replace"
+# vSwitchIds = ["vsw-replace"]
+# securityGroupId = "sg-replace"
+
+# Non-secret variables for the tool installation step. Only used without [backend.image].
+# [backend.template.env]
+# MISE_LOG_LEVEL = "info"
+
+[defaults]
+retention = 3
+
+# Optional static hostname mappings written to the sandbox /etc/hosts during prepare.
+# hosts = { "192.168.1.11" = ["bju", "bju-ext-001"] }
+
+# Optional non-secret variables for every project's prepare and runtime.
+# [defaults.env]
+# HTTPS_PROXY = "http://proxy.example.com:1080"

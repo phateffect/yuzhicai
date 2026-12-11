@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import { templateFingerprint } from "../backends/e2b/template.js";
-import type { BackendSpec, ProjectSpec } from "../config/schema.js";
+import { aliyunTemplateSpec, backendTemplateRef, type BackendSpec, type ProjectSpec } from "../config/schema.js";
 import type { AppDatabase } from "../db/database.js";
 import { getSnapshot, getSnapshotHead, type Snapshot } from "../db/snapshots.js";
 
 export function snapshotSource(project: ProjectSpec, backend: BackendSpec): string {
+  const build = aliyunTemplateSpec(backend);
   return createHash("sha256").update(JSON.stringify([
-    project.repository, project.workspace, project.branch, project.trusted, backend.driver, backend.template,
-    ...(backend.driver === "e2b" ? [backend.provider, ...(backend.build ? [templateFingerprint(backend.build)] : [])] : []),
+    project.repository, project.workspace, project.branch, project.trusted,
+    "e2b", backendTemplateRef(backend), backend.provider,
+    ...(build ? [templateFingerprint(build)] : []),
   ])).digest("hex");
 }
 

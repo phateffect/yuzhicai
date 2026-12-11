@@ -17,3 +17,7 @@ Secrets can be rotated without rebuilding a snapshot. Checkpoints are always loa
 Network profiles accept raw environment-backed headers and GitLab, GitHub, Basic Auth and custom header recipes. Resolve recipes before calling the backend. Aliyun Agent Sandbox sends rules for exact destinations on HTTPS port 443 to its egress gateway. Clear the rules before snapshotting and preserve the configured outbound selectors. Resolve the current profile again on restore. A VPC can use the template's network access with no project-level allowlist.
 
 Define reusable recipes under `[authorization.<name>]` and attach them with project `authorizations`. Merge them with the selected network profile when creating or restoring a sandbox. Require project trust and reject recipe headers that repeat an existing header at the same destination, comparing names case-insensitively. A project can reference credentials without declaring a network profile.
+
+Amended by ADR 0010: Network profiles declare host rules only. Credential recipes live in `authorizations.toml` as `[authorizations.<name>]` and are attached per project phase; inline profile authorizations and raw profile headers were removed.
+
+Amended by ADR 0011: the Gondolin placeholder compiler and `allowedInternal` were removed. Authorizations are resolved on the host and applied as Aliyun exact-host rules; ADR 0012 replaces them on a live sandbox at delivery.

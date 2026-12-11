@@ -16,7 +16,6 @@ export async function createRuntime(options: RuntimeFactoryOptions = {}): Promis
     db,
     config,
     store,
-    snapshotsDir: paths.snapshotsDir,
     jobsDir: paths.jobsDir,
     ...(options.signal ? { signal: options.signal } : {}),
   });

@@ -13,3 +13,5 @@ Real QEMU validation confirmed both external reconnection while the creator is a
 ## Consequences
 
 Gondolin supports interactive and non-interactive foreground execution through native SDK streaming and PTY APIs. It does not support detached delivery. No daemon, background supervisor, sandbox gateway, process proxy or remote execution server is introduced. Public APIs do not expose generic exec, file or process-management operations.
+
+Amended by ADR 0011: the Gondolin driver, the in-process `launch()` handle and the Embedded/Detached naming are gone. `yzc run <project> -- <command>` and the capability-gated `detach` remain, and the Aliyun adapter fails closed on detached delivery for the same reason: independent lifetime, external access and persistent authentication are unproven.
