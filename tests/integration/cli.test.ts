@@ -1,5 +1,7 @@
 import { Writable } from "node:stream";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join, delimiter } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -123,6 +125,14 @@ async function fakePodman(loggedIn: boolean) {
 }
 
 describe("yzc CLI", () => {
+  it("runs its executable entry point through a symlink", async () => {
+    const link = join(directory, "yzc.ts");
+    await symlink(fileURLToPath(new URL("../../src/cli/main.ts", import.meta.url)), link);
+    const result = spawnSync(process.execPath, ["--import", "tsx", link, "--version"], { encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
   it("builds a local image through the default runtime", async () => {
     const engineLog = await fakePodman(false);
     await store.update((draft) => {

@@ -689,7 +689,7 @@ TOML 是声明式项目及 Backend 配置的主要来源。
 
 SQLite 保存运行时状态。
 
-CLI 和 HTTP API 对项目配置的修改必须通过统一 Config Store，采用原子写入和并发控制，并且只写入内容发生变化的文件。
+CLI 和 HTTP API 对项目配置的修改必须通过统一 Config Store。写入方使用配置目录中的 SQLite 锁串行执行读取、修改和写回，并逐个原子替换内容发生变化的 TOML 文件。
 
 避免 TOML 与 SQLite 同时保存两份可独立修改的项目配置。
 
@@ -745,7 +745,7 @@ Cleanup Temporary Sandbox
 
 ### 12.3 Incremental Prepare
 
-默认优先复用最新有效 Snapshot。Prepare、Resolve 和 Run 都会检查快照记录的来源是否与当前配置匹配。来源包含仓库、分支、工作目录、项目的 mise 信任状态、Driver 和模板。旧快照缺少来源记录时仍可列出和 pin，重新预热后才能恢复。
+默认优先复用最新有效 Snapshot。Prepare、Resolve 和 Run 都会检查快照记录的来源是否与当前配置匹配。来源包含仓库、分支、工作目录、项目的 mise 信任状态、Driver、模板、地域和 Team。当前 Backend 的旧快照仍可列出和 pin。缺少可验证来源的快照需要重新 prepare 才能恢复。
 
 ```text
 Restore Latest Snapshot

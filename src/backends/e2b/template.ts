@@ -270,7 +270,8 @@ export class AliyunTemplateBuilder {
       } while (Date.now() < deadline);
       throw new ProviderError(`Timed out waiting for Aliyun template ${alias} (${templateId}). Retry to continue waiting.`);
     } catch (error) {
-      if (error instanceof YuzhicaiError || signal?.aborted) throw error;
+      if (signal?.aborted) throw new DOMException("Aliyun template build cancelled.", "AbortError");
+      if (error instanceof YuzhicaiError) throw error;
       const secrets = [
         configuredValue(build.accessKeyId, this.env)?.trim(),
         configuredValue(build.accessKeySecret, this.env)?.trim(),

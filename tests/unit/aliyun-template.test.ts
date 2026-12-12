@@ -39,6 +39,23 @@ describe("Aliyun managed templates", () => {
     await expect(builder.ensure()).rejects.toThrow("provider detail: [REDACTED] [REDACTED]");
   });
 
+  it("does not expose a provider error that arrives concurrently with cancellation", async () => {
+    const db = createDatabase(":memory:");
+    databases.push(db);
+    const controller = new AbortController();
+    const api = {
+      list: async () => {
+        controller.abort();
+        throw new Error("provider detail: synthetic-ram-secret");
+      },
+      create: vi.fn(), status: vi.fn(),
+    };
+    const builder = new AliyunTemplateBuilder(db, build, () => api, {
+      ALIBABA_CLOUD_ACCESS_KEY_SECRET: "synthetic-ram-secret",
+    });
+    await expect(builder.ensure(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+  });
+
   it("requires an explicit AccessKey pair and accepts an optional STS token or a literal ID", () => {
     const missing = "Missing Aliyun template build credential";
     expect(() => readTemplateCredentials(build, { E2B_API_KEY: "fixture" })).toThrow(`${missing}: env:ALIBABA_CLOUD_ACCESS_KEY_ID`);

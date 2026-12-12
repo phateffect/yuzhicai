@@ -15,10 +15,10 @@ export class BackendRegistry {
   }
 
   get(id?: string): Backend {
-    if (this.#driver) return this.#driver;
     const spec = this.#config().backend;
     if (!spec) throw new Error("No [backend] is configured in config.toml");
     if (id !== undefined && id !== spec.provider) throw new Error(`Unknown backend: ${id}`);
+    if (this.#driver) return this.#driver;
     const template = typeof spec.template === "object" ? aliyunTemplateSpec(spec)! : undefined;
     const builder = template ? new AliyunTemplateBuilder(this.db, template, undefined, this.env) : undefined;
     this.#driver = new AliyunE2BDriver(

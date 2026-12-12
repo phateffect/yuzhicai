@@ -105,6 +105,10 @@ export class SnapshotService {
       const orphan = snapshot.status !== "ready" && Date.parse(snapshot.createdAt) + this.#graceMs <= now;
       const beyondRetention = snapshot.status === "ready" && (retentionIndexes.get(snapshot.id) ?? 0) >= retention;
       if (!expired && !orphan && !beyondRetention && snapshot.status !== "deleting") continue;
+      if (snapshot.backendId !== this.options.config.backend?.provider) {
+        skipped.push({ id: snapshot.id, reason: "unsupported backend" });
+        continue;
+      }
       const protection = this.#protection(snapshot, protections);
       if (protection) skipped.push({ id: snapshot.id, reason: protection });
       else candidates.push(snapshot.id);

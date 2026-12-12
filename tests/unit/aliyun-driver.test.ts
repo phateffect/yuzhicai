@@ -1,3 +1,4 @@
+import { Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { AliyunE2BDriver } from "../../src/backends/e2b/aliyun.js";
 import { parseConfig, type AliyunBackendSpec, type AliyunTemplateSpec } from "../../src/config/schema.js";
@@ -38,6 +39,28 @@ function fixture() {
 }
 
 describe("Aliyun E2B", () => {
+  it("redacts credentials split across stdout and stderr chunks independently", async () => {
+    const { driver, sandbox } = fixture();
+    const secret = "synthetic-token";
+    const ref = await driver.create("coding-base", {
+      network: { ...network, headers: { "example.test": { "X-Token": secret } } },
+    });
+    let out = "", err = "";
+    const stdout = new Writable({ write(chunk, _encoding, done) { out += chunk.toString(); done(); } });
+    const stderr = new Writable({ write(chunk, _encoding, done) { err += chunk.toString(); done(); } });
+    sandbox.commands.run.mockImplementation(async (_shell, callbacks) => {
+      callbacks.onStdout("out synthetic-");
+      expect(out).toBe("out ");
+      callbacks.onStderr("err synt");
+      callbacks.onStdout("token synth");
+      callbacks.onStderr("hetic-token!");
+      return { exitCode: 0, stdout: "out synthetic-token synth", stderr: "err synthetic-token!" };
+    });
+    await driver.exec(ref, { argv: ["test"], stdout, stderr });
+    expect(out).toBe("out [REDACTED] synth");
+    expect(err).toBe("err [REDACTED]!");
+  });
+
   it("creates, snapshots, restores and deletes with the configured provider", async () => {
     const { driver, sdk, sandbox } = fixture();
     const withEnv = { ...options, env: { NO_PROXY: "localhost" } };

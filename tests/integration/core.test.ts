@@ -7,7 +7,7 @@ import { parseConfig, type Authorization, type Config, type ProjectSpec } from "
 import { createDatabase, type AppDatabase } from "../../src/db/database.js";
 import { createJob, getJob, listJobs } from "../../src/db/jobs.js";
 import { insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
-import { registerManagedSandbox } from "../../src/db/sandboxes.js";
+import { listManagedSandboxes, registerManagedSandbox } from "../../src/db/sandboxes.js";
 import { Yuzhicai, type YuzhicaiOptions } from "../../src/core/yuzhicai.js";
 import { UnsupportedCapabilityError } from "../../src/core/errors.js";
 import { snapshotSource } from "../../src/snapshots/source.js";
@@ -384,6 +384,18 @@ describe("Yuzhicai environment consumption", () => {
     expect(backend.commands.map(({ argv }) => argv.at(-1))).not.toContain("true");
   });
 
+  it("keeps a failed initialization visible when the sandbox cannot be destroyed", async () => {
+    config.authorizations = structuredClone(privateAuthorizations);
+    config.projects.app = privateProject();
+    core = newCore({ GIT_TOKEN: "git-canary", NEXUS_PASSWORD: "nexus-canary" });
+    seedSnapshot();
+    backend.applyNetwork = async () => { throw new Error("network update failed"); };
+    backend.destroy = async () => { throw new Error("delete failed for git-canary"); };
+    await expect(core.run({ project: "app", command: ["true"] })).rejects.toThrow(/network update failed.*delete failed for \[REDACTED\]/s);
+    expect(listManagedSandboxes(db)[0]?.status).toBe("orphaned");
+    expect(listJobs(db)[0]?.error).not.toContain("git-canary");
+  });
+
   it("merges common and runtime authorization env for the delivered sandbox", async () => {
     config.defaults.env = { HTTPS_PROXY: "http://proxy.example.test:1080", COMMON_ONLY: "common", SHARED: "common" };
     config.authorizations.selected = {
@@ -462,6 +474,19 @@ describe("Yuzhicai environment consumption", () => {
 });
 
 describe("Yuzhicai.recover", () => {
+  it("records unsupported legacy sandboxes and continues recovery", async () => {
+    for (const backendId of ["gondolin", "aliyun"]) registerManagedSandbox(db, {
+      id: backendId, backendId, providerSandboxRef: `vm-${backendId}`, jobId: null,
+      status: "preparing", createdAt: "2020-01-01T00:00:00.000Z", expiresAt: null, metadata: "{}",
+    });
+    const lookup = vi.fn(() => backend);
+    core = new Yuzhicai({ config, store, db, jobsDir: directory, backend: lookup });
+    const result = await core.recover();
+    expect(result.orphanedSandboxes).toEqual(["gondolin"]);
+    expect(result.destroyedSandboxes).toEqual(["aliyun"]);
+    expect(lookup.mock.calls).toEqual([["aliyun"]]);
+  });
+
   it("interrupts stale jobs and never destroys delivered sandboxes", async () => {
     createJob(db, {
       id: "stale-job", type: "prepare", projectId: "app", backendId: "aliyun", status: "running",

@@ -10,6 +10,7 @@ import { registerManagedSandbox } from "../../src/db/sandboxes.js";
 import { SnapshotService } from "../../src/snapshots/service.js";
 import { snapshotSource } from "../../src/snapshots/source.js";
 import { FakeBackend } from "../helpers/fake-backend.js";
+import { BackendRegistry } from "../../src/backends/registry.js";
 
 let directory: string;
 let db: AppDatabase;
@@ -49,6 +50,13 @@ function snapshot(id: string, hour: number, overrides: Partial<SnapshotInput> = 
 }
 
 describe("SnapshotService.resolve", () => {
+  it.each([{ region: "cn-shanghai" }, { teamId: "different-team" }])("rejects a prebuilt template snapshot after scope changes to %j", (change) => {
+    insertSnapshot(db, snapshot("current", 3, { status: "pending" }));
+    publishSnapshot(db, "current");
+    Object.assign(config.backend!, change);
+    expect(() => service.resolve("app")).toThrow(/No ready snapshot/);
+  });
+
   it("lists current Aliyun snapshots alongside records from older backends", () => {
     insertSnapshot(db, snapshot("current", 2));
     insertSnapshot(db, snapshot("old-gondolin", 1, { backendId: "gondolin" }));
@@ -85,6 +93,16 @@ describe("SnapshotService.resolve", () => {
 });
 
 describe("SnapshotService.gc", () => {
+  it("preserves records for removed backends without sending them to Aliyun", async () => {
+    const registry = new BackendRegistry(config, db);
+    registry.get("aliyun");
+    expect(() => registry.get("gondolin")).toThrow(/Unknown backend/);
+    insertSnapshot(db, snapshot("old-gondolin", 1, { backendId: "gondolin" }));
+    const result = await service.gc({ retention: 0 });
+    expect(result.skipped).toContainEqual({ id: "old-gondolin", reason: "unsupported backend" });
+    expect(getSnapshot(db, "old-gondolin")?.status).toBe("ready");
+    expect(backend.deletedSnapshots).toEqual([]);
+  });
   it("retains N and protects heads, pins, leases and delivered sandboxes", async () => {
     for (const [index, id] of ["s0", "s1", "s2", "s3", "s4", "s5"].entries()) {
       insertSnapshot(db, snapshot(id, index, id === "s5" ? { status: "pending" } : {}));

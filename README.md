@@ -318,13 +318,13 @@ YZC_RUN_ALIYUN_CONTRACT=1 mise exec -- pnpm exec vitest run tests/contract
 ## Security and lifecycle
 
 - Only complete prepares can publish a snapshot; failed or older results cannot replace a newer head.
-- TOML is the declarative source of truth. SQLite stores runtime metadata only. The Config Store writes each changed file atomically.
+- TOML is the declarative source of truth. The Config Store serializes writers with a SQLite lock in the configuration directory and replaces each changed TOML file atomically.
 - Real credentials exist only in the control plane and the backend egress proxy. Configuration files hold environment references, and every project or authorization environment value is a non-secret literal.
 - A delivered sandbox never keeps the credentials of its preparation: they are cleared and replaced with the runtime phase before delivery.
 - yuzhicai never handles the local engine's registry password. Template registry authentication is resolved before API access and excluded from fingerprints and tags.
 - SQLite transactions and renewable leases coordinate independent CLI processes. Publication verifies the prepare lease inside the transaction.
 - GC claims snapshots in SQLite after rechecking heads, pins, live leases and delivered sandboxes. A claimed snapshot is unavailable for pinning or restore, and a later GC can retry failed deletion.
-- Prepare, resolve and run reuse snapshots whose recorded source matches the current project and backend configuration. Snapshots created before source tracking was added remain listed and pinnable. Run `yzc prepare <project>` once to replace an older head.
+- Prepare, resolve and run reuse snapshots whose recorded source matches the current project, template, region and Team. Legacy snapshots under the current backend stay listed and pinnable. Run `yzc prepare <project>` once if a head predates source tracking or was prepared with a prebuilt Template ID before region and Team were recorded.
 - Project trust applies to every phase that selects an authorization, including a run-time `--network` override.
 - Snapshot files are sensitive artifacts even when the runtime network profile is public.
 - No Git push, SSH private keys, plaintext guest tokens, TLS-verification bypass, Shogun dependency or resident server is used.

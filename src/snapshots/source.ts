@@ -9,7 +9,7 @@ export function snapshotSource(project: ProjectSpec, backend: BackendSpec): stri
   return createHash("sha256").update(JSON.stringify([
     project.repository, project.workspace, project.branch, project.trusted,
     "e2b", backendTemplateRef(backend), backend.provider,
-    ...(build ? [templateFingerprint(build)] : []),
+    ...(build ? [templateFingerprint(build)] : [backend.region, backend.teamId]),
   ])).digest("hex");
 }
 

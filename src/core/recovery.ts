@@ -7,6 +7,7 @@ import { safeErrorMessage } from "../network/secrets.js";
 
 export interface RecoveryOptions {
   db: AppDatabase;
+  backendId: string | undefined;
   backend: (id: string) => Backend;
   now?: () => Date;
 }
@@ -36,21 +37,19 @@ export async function recoverResources(options: RecoveryOptions): Promise<Recove
   for (const sandbox of listManagedSandboxes(options.db)) {
     if (sandbox.status === "delivered" || sandbox.status === "destroyed") continue;
     if (sandbox.jobId && activeOwners.has(sandbox.jobId)) continue;
-    const backend = options.backend(sandbox.backendId);
-    if (backend.capabilities().sandboxReconnection !== true) {
-      updateManagedSandbox(options.db, sandbox.id, { status: "orphaned" });
-      result.orphanedSandboxes.push(sandbox.id);
-      continue;
-    }
     try {
-      await backend.destroy({ id: sandbox.providerSandboxRef });
-      updateManagedSandbox(options.db, sandbox.id, { status: "destroyed" });
-      result.destroyedSandboxes.push(sandbox.id);
+      const backend = sandbox.backendId === options.backendId ? options.backend(sandbox.backendId) : undefined;
+      if (backend?.capabilities().sandboxReconnection === true) {
+        await backend.destroy({ id: sandbox.providerSandboxRef });
+        updateManagedSandbox(options.db, sandbox.id, { status: "destroyed" });
+        result.destroyedSandboxes.push(sandbox.id);
+        continue;
+      }
     } catch (error) {
-      updateManagedSandbox(options.db, sandbox.id, { status: "orphaned" });
-      result.orphanedSandboxes.push(sandbox.id);
       result.errors.push(safeErrorMessage(error));
     }
+    updateManagedSandbox(options.db, sandbox.id, { status: "orphaned" });
+    result.orphanedSandboxes.push(sandbox.id);
   }
   return result;
 }

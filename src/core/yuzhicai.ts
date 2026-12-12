@@ -296,7 +296,9 @@ export class Yuzhicai {
   }
 
   recover(): Promise<RecoveryResult> {
-    return recoverResources({ db: this.options.db, backend: this.#backendFactory });
+    return recoverResources({
+      db: this.options.db, backendId: this.options.config.backend?.provider, backend: this.#backendFactory,
+    });
   }
 
   /**
@@ -386,9 +388,17 @@ export class Yuzhicai {
         backend, sandbox, descriptor, jobId, managedId, lease, releaseRestore, logger, secretValues, env: runtimeEnv,
       };
     } catch (error) {
-      const message = safeErrorMessage(error, secretValues);
-      if (sandbox) await backend.destroy(sandbox).catch(() => undefined);
-      if (managedId) updateManagedSandbox(this.options.db, managedId, { status: "destroyed" });
+      let message = safeErrorMessage(error, secretValues);
+      let status: "destroyed" | "orphaned" = "destroyed";
+      if (sandbox) {
+        try {
+          await backend.destroy(sandbox);
+        } catch (cleanupError) {
+          status = "orphaned";
+          message += `\nSandbox ${sandbox.id} cleanup failed: ${safeErrorMessage(cleanupError, secretValues)}`;
+        }
+      }
+      if (managedId) updateManagedSandbox(this.options.db, managedId, { status });
       if (jobCreated) updateJob(this.options.db, jobId, { status: "failed", finishedAt: new Date().toISOString(), error: message });
       if (error instanceof YuzhicaiError) throw new YuzhicaiError(message, error.exitCode, error.fix);
       throw new ProviderError(message);

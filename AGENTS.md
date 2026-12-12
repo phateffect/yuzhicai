@@ -28,7 +28,7 @@ Use `HTTPS_PROXY=http://192.168.31.101:2080` only for downloads when needed. Nev
 
 ## Structure
 
-- `src/config`: validated three-file TOML (`config.toml`, `authorizations.toml`, `runtime.toml`) and the atomic Config Store, which writes only changed files.
+- `src/config`: validated three-file TOML (`config.toml`, `authorizations.toml`, `runtime.toml`) and the Config Store, which serializes cross-process writers and atomically replaces changed files.
 - `src/network`: secret resolution and the resolved network profile handed to the backend.
 - `src/backends`: internal Backend contract, Aliyun E2B adapter and template builder. One configuration has one `[backend]` with `provider = "aliyun"`.
 - `src/images`: builds with the built-in Dockerfile under `images/<provider>` and registry pushes.

@@ -4,7 +4,7 @@ import type { BuiltTemplate } from "./template.js";
 import type { AliyunBackendSpec, AliyunTemplateSpec } from "../../config/schema.js";
 import { ProviderError, UnsupportedCapabilityError } from "../../core/errors.js";
 import { networkSecretValues } from "../../network/profiles.js";
-import { redact, resolveSecret, safeErrorMessage, type SecretEnvironment } from "../../network/secrets.js";
+import { redact, resolveSecret, safeErrorMessage, streamRedactor, type SecretEnvironment } from "../../network/secrets.js";
 import type { ResolvedNetworkProfile } from "../../network/profiles.js";
 import type { Backend, BackendCapabilities, BackendDoctorCheck, Command, ExecResult, SandboxOptions, SandboxRef, SavedSnapshot, SnapshotRef } from "../types.js";
 
@@ -177,13 +177,15 @@ export class AliyunE2BDriver implements Backend {
     const { sandbox, secretValues } = this.#sandbox(ref);
     return this.#call(async ({ apiKey }) => {
       const sensitive = [apiKey, ...secretValues];
+      const stdout = command.stdout && streamRedactor(sensitive, (text) => { command.stdout!.write(text); });
+      const stderr = command.stderr && streamRedactor(sensitive, (text) => { command.stderr!.write(text); });
       const options: CommandStartOpts = {
         timeoutMs: 0,
         ...(command.cwd ? { cwd: command.cwd } : {}),
         ...(command.env ? { envs: command.env } : {}),
         ...(command.signal ? { signal: command.signal } : {}),
-        ...(command.stdout ? { onStdout: (chunk) => { command.stdout!.write(redact(chunk, sensitive)); } } : {}),
-        ...(command.stderr ? { onStderr: (chunk) => { command.stderr!.write(redact(chunk, sensitive)); } } : {}),
+        ...(stdout ? { onStdout: stdout.push } : {}),
+        ...(stderr ? { onStderr: stderr.push } : {}),
       };
       const output = ({ exitCode, stdout, stderr }: ExecResult): ExecResult => ({
         exitCode, stdout: redact(stdout, sensitive), stderr: redact(stderr, sensitive),
@@ -215,6 +217,9 @@ export class AliyunE2BDriver implements Backend {
           return output({ exitCode: error.exitCode, stdout: error.stdout, stderr: error.stderr });
         }
         throw error;
+      } finally {
+        stdout?.flush();
+        stderr?.flush();
       }
     }, undefined, secretValues);
   }
@@ -233,7 +238,7 @@ export class AliyunE2BDriver implements Backend {
       await attachment.sandbox.updateNetwork({ ...update, rules: {} }, options);
       if (credentials) await attachment.sandbox.updateNetwork(update, options);
     }, undefined, [...attachment.secretValues, ...secretValues]);
-    attachment.secretValues = secretValues;
+    attachment.secretValues = [...new Set([...attachment.secretValues, ...secretValues])];
     if (credentials) attachment.clearedNetwork = { ...update, rules: {} };
     else delete attachment.clearedNetwork;
   }

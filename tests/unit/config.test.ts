@@ -385,7 +385,7 @@ describe("ConfigStore", () => {
     await store.update((draft) => {
       draft.projects.app = project({ trusted: true, snapshot: { authorizations: ["gitlab"], envs: {} }, runtime: { authorizations: [], envs: { COMMON: "value" } } });
     });
-    expect(await readdir(directory)).toEqual(["authorizations.toml", "config.toml", "runtime.toml"]);
+    expect((await readdir(directory)).filter((name) => name.endsWith(".toml"))).toEqual(["authorizations.toml", "config.toml", "runtime.toml"]);
     expect(await readFile(store.configFile, "utf8")).toContain("# backend and prepare behaviour");
     expect(await readFile(store.authorizationsFile, "utf8")).toContain("args = { token = \"env:GITLAB_PAT\" }");
     const saved = await store.load();
@@ -412,17 +412,17 @@ describe("ConfigStore", () => {
     const store = new ConfigStore(join(directory, "nested", "config.toml"));
     expect(await store.load()).toEqual(parseConfig({}));
     await store.update((draft) => { draft.projects.app = project(); });
-    expect(await readdir(join(directory, "nested"))).toEqual(["runtime.toml"]);
+    expect((await readdir(join(directory, "nested"))).filter((name) => name.endsWith(".toml"))).toEqual(["runtime.toml"]);
     expect(await readFile(store.runtimeFile, "utf8")).toContain("[projects.app.runtime.envs]");
   });
 
   it("serializes concurrent updates without losing projects", async () => {
     const directory = await temporaryDirectory();
-    const store = new ConfigStore(join(directory, "config.toml"));
-    await Promise.all(Array.from({ length: 12 }, (_, index) => store.update((config) => {
+    const path = join(directory, "config.toml");
+    await Promise.all(Array.from({ length: 12 }, (_, index) => new ConfigStore(path).update((config) => {
       config.projects[`app-${index}`] = project();
     })));
-    expect(Object.keys((await store.load()).projects)).toHaveLength(12);
+    expect(Object.keys((await new ConfigStore(path).load()).projects)).toHaveLength(12);
   });
 
   it("does not write when an update is invalid", async () => {
@@ -434,7 +434,7 @@ describe("ConfigStore", () => {
     await expect(store.update((config) => {
       config.projects.app = project({ snapshot: { authorizations: ["missing"], envs: {} } });
     })).rejects.toThrow(/unknown authorization/i);
-    expect(await readdir(directory)).toEqual([]);
+    expect((await readdir(directory)).filter((name) => name.endsWith(".toml"))).toEqual([]);
   });
 
   it("reports misplaced tables and unknown references with the offending file", async () => {

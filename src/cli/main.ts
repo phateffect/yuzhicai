@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { AppPaths } from "../config/paths.js";
 import type { Config } from "../config/schema.js";
@@ -28,7 +29,15 @@ export type RuntimeFactory = (options?: RuntimeFactoryOptions) => Promise<CliRun
 
 export { runCli };
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+function isEntryPoint(): boolean {
+  try {
+    return Boolean(process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
   const controller = new AbortController();
   let interrupted = false;
   const onSigint = () => {

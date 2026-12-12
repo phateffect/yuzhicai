@@ -13,3 +13,5 @@ Gondolin carried the Embedded lifecycle, native handles and local checkpoint fil
 ## Consequences
 
 `provider` accepts only `aliyun`. `launch()` and `EnvironmentHandle` are gone from the public API; `run` and `detach` remain. `recover()` marks unfinished sandboxes as orphaned, because Aliyun does not document reconnection. `allowedInternal` is removed from network profiles; managed VPC templates use `allowed` and `denied`. Snapshots keep their `aliyun` backend ID and fingerprints, so existing Aliyun snapshots stay reusable. The earlier Gondolin validation record is archived under `docs/archive/` and is not evidence for the shipped tool.
+
+`recover()` keeps unfinished sandboxes with removed backend IDs visible as orphaned. GC skips snapshots with removed backend IDs. For the current Aliyun backend, the later scope validation documents which snapshot fingerprints remain reusable. [Config writers and snapshot scope](0014-config-writers-and-snapshot-scope.md)
