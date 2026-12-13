@@ -14,12 +14,13 @@ Aliyun E2B is the only backend. It supports prepare, snapshot restore, foregroun
 
 - An Aliyun E2B Team and a second-generation template with Snapshot enabled.
 - Docker or Podman on the host to build images with `yzc build`.
-- Node.js 24 and pnpm, installed through mise.
+- Node.js 24, pnpm, pre-commit and gitleaks, installed through mise.
 
 ## Install and build
 
 ```bash
 mise install
+mise exec -- pre-commit install
 mise exec -- pnpm install
 mise exec -- pnpm build
 mise exec -- pnpm test
@@ -326,6 +327,7 @@ YZC_RUN_ALIYUN_CONTRACT=1 mise exec -- pnpm exec vitest run tests/contract
 - GC claims snapshots in SQLite after rechecking heads, pins, live leases and delivered sandboxes. A claimed snapshot is unavailable for pinning or restore, and a later GC can retry failed deletion.
 - Prepare, resolve and run reuse snapshots whose recorded source matches the current project, template, region and Team. Legacy snapshots under the current backend stay listed and pinnable. Run `yzc prepare <project>` once if a head predates source tracking or was prepared with a prebuilt Template ID before region and Team were recorded.
 - Project trust applies to every phase that selects an authorization, including a run-time `--network` override.
+- Committing runs the official gitleaks `gitleaks-system` pre-commit hook (pinned `v8.30.1` in `.pre-commit-config.yaml`) against staged changes with the mise-installed binary and redacted output; first install clones the hook repository from GitHub. `mise run secrets:scan` scans the whole Git history, and `.gitleaksignore` holds only the exact commit fingerprints of the two synthetic AccessKey fixtures in the unit-test history. A newly staged secret is always flagged; rewriting historical lines that contain the fixture requires a conscious `gitleaks:allow` comment or a new fingerprint entry.
 - Snapshot files are sensitive artifacts even when the runtime network profile is public.
 - No Git push, SSH private keys, plaintext guest tokens, TLS-verification bypass, Shogun dependency or resident server is used.
 

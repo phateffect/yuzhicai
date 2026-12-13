@@ -10,13 +10,17 @@ Use mise and pnpm:
 
 ```bash
 mise install
+mise exec -- pre-commit install
 mise exec -- pnpm install
 mise exec -- pnpm build
 mise exec -- pnpm typecheck
 mise exec -- pnpm test
 mise exec -- pnpm test:integration
 mise exec -- pnpm test:contract
+mise run secrets:scan
 ```
+
+The pre-commit hook is the official gitleaks `gitleaks-system` hook, pinned to `v8.30.1` in `.pre-commit-config.yaml`, scanning staged changes with the mise-installed binary; commit from a mise-activated shell. `mise run secrets:scan` scans the full Git history. `.gitleaksignore` lists the exact commit fingerprints of the two synthetic AccessKey fixtures in the unit-test history and nothing else.
 
 Run the real Aliyun contracts only when intended. They create billable sandboxes and need `E2B_API_KEY`, `E2B_API_URL`, `E2B_DOMAIN`, `YZC_ALIYUN_TEMPLATE`, and a matching `YZC_ALIYUN_REGION` and `YZC_ALIYUN_TEAM_ID`:
 
