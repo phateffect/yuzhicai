@@ -31,13 +31,14 @@ describe("prepare commands", () => {
     expect(resetCommand({ ...project, branch: undefined })).toEqual(["git", "reset", "--hard", "origin/HEAD"]);
   });
 
-  it("uses non-interactive mise commands and explicit trust", () => {
+  it("uses non-interactive mise commands and always trusts the workspace", () => {
     expect(miseCommands(project)).toEqual([
       ["mise", "--yes", "trust"],
       ["mise", "install"],
       ["mise", "run", "prepare"],
     ]);
     expect(miseCommands({ ...project, trusted: false })).toEqual([
+      ["mise", "--yes", "trust"],
       ["mise", "install"],
       ["mise", "run", "prepare"],
     ]);

@@ -90,12 +90,12 @@ describe("authorizations", () => {
     expect(() => resolveNetworkProfile(phaseNetworkProfile(config, "app", "snapshot"), { NEXUS_PASSWORD: "pass" })).toThrow(/GITLAB_PAT/);
   });
 
-  it("requires trust and rejects duplicate Authorization for the same host", () => {
+  it("rejects duplicate Authorization for the same host", () => {
     const authorization = { host: "git.example.test", type: "basic_auth", args: { userName: "oauth2", password: "env:GITLAB_PAT" } };
     expect(() => parseConfig({
       authorizations: { git: authorization },
-      projects: { app: project({ trusted: false, snapshot: { authorizations: ["git"], envs: {} } }) },
-    })).toThrow(/trusted/i);
+      projects: { app: project({ snapshot: { authorizations: ["git"], envs: {} } }) },
+    })).not.toThrow();
     expect(() => parseConfig({
       authorizations: { git: authorization, legacy: { host: "GIT.example.test", type: "header", args: { header: "authorization", value: "env:LEGACY" } } },
       projects: { app: project({ snapshot: { authorizations: ["git", "legacy"], envs: {} } }) },

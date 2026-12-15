@@ -1,0 +1,12 @@
+# The builder's project list is the team-wide authority for how snapshots are built.
+[projects.kt-mixer]
+repository = "https://git.leyantech.com/team/kt-mixer.git"
+branch = "main"
+schedule = "1d"
+
+[projects.kt-mixer.snapshot]
+authorizations = ["gitlab", "nexus"]
+
+# The builder never delivers runtime credentials; members apply their own on connect.
+[projects.kt-mixer.runtime]
+authorizations = []

@@ -1,0 +1,10 @@
+# Build-grade credentials live only on the builder host. Members never see these.
+[authorizations.gitlab]
+host = "git.leyantech.com"
+type = "gitlab"
+args = { token = "env:GITLAB_PAT" }
+
+[authorizations.nexus]
+host = "nexus.leyantech.com"
+type = "basic_auth"
+args = { userName = "readonlyUser", password = "env:NEXUS_PASSWORD" }

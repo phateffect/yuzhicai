@@ -10,7 +10,6 @@ import { insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
 import { listManagedSandboxes, registerManagedSandbox } from "../../src/db/sandboxes.js";
 import { Yuzhicai, type YuzhicaiOptions } from "../../src/core/yuzhicai.js";
 import { UnsupportedCapabilityError } from "../../src/core/errors.js";
-import { snapshotSource } from "../../src/snapshots/source.js";
 import { FakeBackend } from "../helpers/fake-backend.js";
 
 const noAuthorizations = { authorizations: [], envs: {} };
@@ -81,7 +80,7 @@ function seedSnapshot(id = "snapshot-1"): void {
   insertSnapshot(db, {
     id, projectId: "app", backendId: "aliyun", providerSnapshotRef: `opaque:${id}`,
     templateRef: "coding-base", gitCommit: "base-commit", createdAt: "2026-12-04T00:00:00.000Z",
-    expiresAt: null, status: "pending", metadata: JSON.stringify({ source: snapshotSource(config.projects.app!, config.backend!) }),
+    expiresAt: null, status: "pending", metadata: "{}",
   });
   publishSnapshot(db, id);
 }
@@ -97,7 +96,7 @@ describe("Yuzhicai project API", () => {
   it("rejects disabled and unknown projects before touching the backend", async () => {
     await expect(core.prepare("disabled")).rejects.toThrow(/disabled/i);
     await expect(core.prepare("missing")).rejects.toThrow(/Unknown project: missing/);
-    expect(() => core.resolve("missing")).toThrow(/Unknown project/);
+    await expect(core.resolve("missing")).rejects.toThrow(/Unknown project/);
     expect(backend.operations).toEqual([]);
   });
 
@@ -229,27 +228,20 @@ describe("Yuzhicai concurrency", () => {
 });
 
 describe("Yuzhicai environment consumption", () => {
-  it("rejects untrusted runtime authorizations before preparing a missing snapshot", async () => {
-    config.authorizations.gitlab = { host: "example.test", type: "gitlab", args: { token: "env:GIT_TOKEN" }, availableInRuntime: true };
-    config.projects.app!.runtime.authorizations = ["gitlab"];
-    await expect(core.run({ project: "app", command: ["true"] })).rejects.toThrow(/explicitly trusted.*runtime/i);
-    await expect(core.detach({ project: "app" })).rejects.toThrow(/explicitly trusted/i);
-    expect(backend.operations).toEqual([]);
-  });
-
-  it.each([
-    ["repository", "https://example.test/replacement.git"],
-    ["workspace", "/workspace/replacement"],
-  ] as const)("rejects reuse after %s changes", async (field, value) => {
+  it("reuses the head after repository or workspace changes (ADR-0016: no source verification)", async () => {
     const first = await core.prepare("app");
-    (config.projects.app! as unknown as Record<string, unknown>)[field] = value;
-    await expect(core.run({ project: "app", command: ["true"], ifMissing: "fail" })).rejects.toThrow(/snapshot/i);
-    const replacement = await core.prepare("app");
-    expect(replacement.id).not.toBe(first.id);
-    expect(replacement).toMatchObject({ backend: "aliyun", driver: "e2b" });
-    expect(backend.operations.filter((operation) => operation === "create")).toHaveLength(2);
-    expect(backend.operations.some((operation) => operation.startsWith("restore:"))).toBe(false);
-    expect(backend.commands.findLast(({ argv }) => argv[1] === "clone")?.argv).toContain(value);
+    for (const [field, value] of [
+      ["repository", "https://example.test/replacement.git"],
+      ["workspace", "/workspace/replacement"],
+    ] as const) {
+      (config.projects.app! as unknown as Record<string, unknown>)[field] = value;
+      const result = await core.run({ project: "app", command: ["true"], ifMissing: "fail" });
+      expect(result.descriptor.snapshotRef).toBe(first.snapshotRef);
+      (config.projects.app! as unknown as Record<string, unknown>)[field] = field === "repository"
+        ? "https://example.test/app.git" : "/workspace/app";
+    }
+    expect(backend.operations.filter((operation) => operation === "create")).toHaveLength(1);
+    expect(backend.operations.some((operation) => operation.startsWith("restore:"))).toBe(true);
   });
 
   it("rejects snapshot reuse after the managed image changes", async () => {
@@ -507,4 +499,18 @@ describe("Yuzhicai.recover", () => {
     expect(backend.destroyed).toContain("vm-temp");
     expect(backend.destroyed).not.toContain("vm-delivered");
   });
+});
+
+it("rejects member-only branch options before standalone provisioning", async () => {
+  await expect(core.run({ project: "app", branch: "topic", command: ["true"] })).rejects.toThrow(/member/);
+  expect(backend.operations).toEqual([]);
+});
+
+it("refreshes the configured repository even when reusing a previous head", async () => {
+  seedSnapshot();
+  config.projects.app!.repository = "https://example.test/new.git";
+  await core.run({ project: "app", command: ["true"] });
+  const git = backend.commands.filter(({ argv }) => argv[0] === "git");
+  expect(git[0]?.argv).toEqual(["git", "remote", "set-url", "origin", config.projects.app!.repository]);
+  expect(git[1]?.argv).toContain("fetch");
 });

@@ -1,7 +1,6 @@
 # Projects. The snapshot phase selects what prepare uses; the runtime phase selects what a restored sandbox uses.
 [projects.kt-mixer]
 repository = "https://git.leyantech.com/team/kt-mixer.git"
-trusted = true
 
 [projects.kt-mixer.snapshot]
 authorizations = ["gitlab", "nexus"]

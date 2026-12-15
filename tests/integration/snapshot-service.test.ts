@@ -8,7 +8,6 @@ import { acquireLease } from "../../src/db/leases.js";
 import { acquireSnapshotRestore, getSnapshot, insertSnapshot, publishSnapshot, type SnapshotInput } from "../../src/db/snapshots.js";
 import { registerManagedSandbox } from "../../src/db/sandboxes.js";
 import { SnapshotService } from "../../src/snapshots/service.js";
-import { snapshotSource } from "../../src/snapshots/source.js";
 import { FakeBackend } from "../helpers/fake-backend.js";
 import { BackendRegistry } from "../../src/backends/registry.js";
 
@@ -45,16 +44,16 @@ function snapshot(id: string, hour: number, overrides: Partial<SnapshotInput> = 
     id, projectId: "app", backendId: "aliyun", providerSnapshotRef: join(directory, "native", `${id}.qcow2`),
     templateRef: "coding-base", gitCommit: `commit-${id}`,
     createdAt: new Date(Date.UTC(2026, 11, 4, hour)).toISOString(), expiresAt: null,
-    status: "ready", metadata: JSON.stringify({ source: snapshotSource(config.projects.app!, config.backend!) }), ...overrides,
+    status: "ready", metadata: "{}", ...overrides,
   };
 }
 
 describe("SnapshotService.resolve", () => {
-  it.each([{ region: "cn-shanghai" }, { teamId: "different-team" }])("rejects a prebuilt template snapshot after scope changes to %j", (change) => {
+  it("resolves the head regardless of backend scope changes (ADR-0016: the builder config is authoritative)", (scope) => {
     insertSnapshot(db, snapshot("current", 3, { status: "pending" }));
     publishSnapshot(db, "current");
-    Object.assign(config.backend!, change);
-    expect(() => service.resolve("app")).toThrow(/No ready snapshot/);
+    Object.assign(config.backend!, scope);
+    expect(service.resolve("app").id).toBe("current");
   });
 
   it("lists current Aliyun snapshots alongside records from older backends", () => {
@@ -72,12 +71,12 @@ describe("SnapshotService.resolve", () => {
     });
   });
 
-  it("keeps legacy snapshots listed and pinnable but requires fresh prepare for reuse", () => {
+  it("keeps legacy snapshots listed, pinnable and reusable", () => {
     insertSnapshot(db, snapshot("legacy", 3, { status: "pending", metadata: "{}" }));
     publishSnapshot(db, "legacy");
     expect(service.list("app").map(({ id }) => id)).toEqual(["legacy"]);
     service.pin("legacy");
-    expect(() => service.resolve("app")).toThrow(/No ready snapshot/);
+    expect(service.resolve("app").id).toBe("legacy");
   });
 
   it("rejects an expired head with an actionable error", () => {

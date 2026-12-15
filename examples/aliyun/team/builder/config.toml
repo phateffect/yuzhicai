@@ -1,0 +1,12 @@
+# Builder role: builds every project snapshot on a schedule and delivers sandboxes over HTTP.
+[backend]
+provider = "aliyun"
+region = "cn-beijing"
+teamId = "replace-with-team-id"
+apiKey = "env:E2B_API_KEY"
+timeoutMs = 1800000
+template = "replace-with-template-id"
+
+[server]
+listen = "127.0.0.1:7080"
+token = "env:YZC_SERVER_TOKEN"

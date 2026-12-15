@@ -34,18 +34,21 @@ function networkUpdate(
 type Connection = { domain: string; apiUrl: string; apiKey: string };
 
 interface AliyunSdk {
+  connect(id: string, options: Connection & { timeoutMs: number }): Promise<Sandbox>;
   create(template: string, options: SandboxOpts): Promise<Sandbox>;
   kill(id: string, connection: Connection): Promise<boolean>;
   deleteSnapshot(id: string, connection: Connection): Promise<boolean>;
 }
 
 const defaultSdk: AliyunSdk = {
+  connect: (id, options) => Sandbox.connect(id, options),
   create: (template, options) => Sandbox.create(template, options),
   kill: (id, options) => Sandbox.kill(id, options),
   deleteSnapshot: (id, options) => Sandbox.deleteSnapshot(id, options),
 };
 
-const snapshotLifetimeMs = 7 * 24 * 60 * 60_000;
+/** Provider snapshots expire after one week; scheduled builds must stay inside this window. */
+export const snapshotLifetimeMs = 7 * 24 * 60 * 60_000;
 
 /** Templates that yuzhicai builds and versions itself, instead of consuming an existing Template ID. */
 export interface ManagedTemplates {
@@ -110,6 +113,14 @@ export class AliyunE2BDriver implements Backend {
     // Snapshot restores cannot override Aliyun's startup env. Exec supplies the current project env.
     const { env: _env, ...restoreOptions } = options;
     return this.#start(snapshot.ref, restoreOptions, this.#networkOptions(restoreOptions));
+  }
+
+  async connect(sandbox: SandboxRef): Promise<SandboxRef> {
+    return this.#call(async (connection) => {
+      const attached = await this.sdk.connect(sandbox.id, { ...connection, timeoutMs: this.config.timeoutMs });
+      this.#sandboxes.set(attached.sandboxId, { sandbox: attached, secretValues: [] });
+      return { id: attached.sandboxId };
+    });
   }
 
   async #start(template: string, options: SandboxOptions, network: NetworkOptions): Promise<SandboxRef> {
@@ -255,6 +266,10 @@ export class AliyunE2BDriver implements Backend {
       if (!snapshot.snapshotId) throw new Error("Aliyun E2B did not return a snapshot ID");
       return { ref: snapshot.snapshotId, expiresAt };
     }, undefined, attachment.secretValues);
+  }
+
+  release(ref: SandboxRef): void {
+    this.#sandboxes.delete(ref.id);
   }
 
   async destroy(ref: SandboxRef): Promise<void> {

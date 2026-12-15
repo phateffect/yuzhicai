@@ -1,0 +1,7 @@
+# Members hold only what a delivered sandbox needs: read-only dependency hosts and,
+# if they choose to expose them, their own Git credentials for pushing code.
+[authorizations.nexus]
+host = "nexus.leyantech.com"
+type = "basic_auth"
+args = { userName = "readonlyUser", password = "env:NEXUS_PASSWORD" }
+availableInRuntime = true

@@ -62,7 +62,7 @@ Changing the managed `build.image` also changes the snapshot source fingerprint.
 
 The new prebuilt image runs commands as its non-root default user. Hosts initialization now updates `/etc/hosts` directly when the containing directory is writable and otherwise uses non-interactive `sudo -n`. The real prepare above passed through this path before Git; insufficient privileges still fail preparation before publication.
 
-Unit and integration tests verify that common, selected named-authorization and project process variables reach prepare/runtime create, restore, exec and shell initialization with the documented precedence, and that both proxy bypass variables include each effective header-injection host. These doubles are not new Provider contract evidence. In the live kt-mixer run, the sandbox's system CA covered curl. Gradle resolved Nexus dependencies after the Agent Sandbox CA was imported into the project's JDK trust store. [Aliyun credential usage limits](https://help.aliyun.com/zh/agent-sandbox/credential-usage-limits)
+Unit and integration tests verify that common, selected named-authorization and project process variables reach prepare/runtime create, restore, exec and shell initialization with the documented precedence, and that both proxy bypass variables include each effective header-injection host. Regression tests also cover concurrent delivery requests, cancellation before handover, retention of host rules, and cleanup after connection or initialization failure. These doubles are not new Provider contract evidence. In the live kt-mixer run, the sandbox's system CA covered curl. Gradle resolved Nexus dependencies after the Agent Sandbox CA was imported into the project's JDK trust store. [Aliyun credential usage limits](https://help.aliyun.com/zh/agent-sandbox/credential-usage-limits)
 
 ## Configuration reorganization and backend removal
 
@@ -87,6 +87,26 @@ Unchanged by the reorganization: the managed template request and name allocatio
 
 `yzc doctor --config examples/aliyun/config.toml` on the reorganized example, with dummy values for every declared secret and the Beijing endpoint pair, exited 0: Node.js, backend capabilities (including credential injection), the four backend secret references and both authorization references passed; the endpoint notice and unavailable detached delivery were the expected warnings. No sandbox was created. This is configuration and CLI evidence, not Provider evidence. The same doubles also show that an FC endpoint (`.e2b.fc.aliyuncs.com`) cannot inject credentials, which `doctor` reports as a failure only once a project selects an authorization.
 
-Unit and integration suites verify that a restored sandbox refreshes Git and mise with the snapshot phase, that the credential switch happens after that refresh and before delivery, that a failed switch destroys the sandbox and redacts both phases, and that builds stop before the engine runs when the registry login is missing. These doubles are not new Provider contract evidence.
+Unit and integration suites verify that a restored sandbox refreshes Git and mise with the snapshot phase, that the credential switch happens after that refresh and before delivery, that a failed switch destroys the sandbox and redacts both phases, and that builds stop before the engine runs when the registry login is missing. Regression tests also cover concurrent delivery requests, cancellation before handover, retention of host rules, and cleanup after connection or initialization failure. These doubles are not new Provider contract evidence.
 
 Local regression tests cover split-chunk output redaction, cancellation during a template API failure, failed sandbox cleanup, and snapshot scope checks using synthetic values and SDK doubles.
+
+## Team mode prerequisites (ADR-0015)
+
+`tests/contract/team-mode.test.ts` (gated by `YZC_RUN_ALIYUN_CONTRACT=1`) verifies the three facts member mode rests on, with `YZC_E2B_MEMBER_API_KEY` as a second key of the same Team; without it the member steps reuse `E2B_API_KEY`, which exercises the mechanics but is not cross-key evidence:
+
+1. A member key connects to (`Sandbox.connect`) and executes in a sandbox the builder key created, and controls its egress through static `Sandbox.updateNetwork` (internet cut and restored, and a header-injection transform rule observed in a response).
+2. A member key restores a snapshot the builder key took.
+3. The scheduled build cycle completes end to end — clean prepare from the template, snapshot, restore of the head, incremental `git fetch` + `mise install` + `mise run prepare`, second snapshot, member restore with workspace verification — printing wall-clock timings for each stage.
+
+Status: **PARTIALLY VERIFIED against template `3u6fq84k2jdl8il1ebqz` (2026-12-14, same-key mode)**:
+
+- PASS: member-key `Sandbox.connect` + exec on a builder-created sandbox; static `updateNetwork` `allowInternetAccess` cut/restore observed from inside the sandbox (curl exit 28 ↔ HTTP 200, repeated across runs); member-key restore of a builder snapshot with marker verification; the full scheduled build cycle in 33.4 s (clean prepare → snapshot → restore head → incremental fetch + `mise install` + `mise run prepare` → snapshot → member restore with workspace checks). Cleanup order fixed to destroy-sandboxes-then-delete-snapshots (a snapshot stays `in use` while a restored sandbox lives).
+- FAIL (Provider limitation): runtime `updateNetwork` transform-header injection does not take effect — attach-instance method, static method, and a 10 s settle wait all leave no injected header, for both a VPC-routed intranet host (`nexus.leyantech.com`) and a public host (`example.com`). Create-time rules worked once and then failed 4/4 times (2 s/5 s/10 s settle waits), so create-time injection is also unreliable. The `allowInternetAccess` switch works while the transform rules do not, and `getInfo` reports `egressProxy: null` (traffic leaves directly, so header rewriting has no tunnel to act on).
+
+Consequences until injection is reliable (requires Aliyun-side clarification of the intended egress-proxy mechanism):
+
+- The Aliyun adapter keeps `sandboxReconnection: null`; member `yzc run` fails closed with `UnsupportedCapabilityError` and `doctor` reports it.
+- Delivered sandboxes cannot be provably stripped of a restore-time injection, and member runtime authorizations cannot be provably applied — both the credential boundary and the runtime feature are blocked on this limitation.
+
+Unit and integration doubles cover the full member flow against the fake backend (deliver → connect → apply runtime phase → command → destroy), the builder delivery endpoint (credential clearing before hand-over, failure destroying only the delivered sandbox), the scheduler (intervals, in-flight coalescing, resume from stored heads), the HTTP surface (auth, status mapping, body limits) and the role-split doctor. Regression tests also cover concurrent delivery requests, cancellation before handover, retention of host rules, and cleanup after connection or initialization failure. These doubles are not new Provider contract evidence.

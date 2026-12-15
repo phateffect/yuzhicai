@@ -66,10 +66,14 @@ export interface Backend {
   buildTemplate?(signal?: AbortSignal, size?: string): Promise<{ alias: string; templateId: string }>;
   create(template: string, options: SandboxOptions): Promise<SandboxRef>;
   restore(snapshot: SnapshotRef, options: SandboxOptions): Promise<SandboxRef>;
+  /** Attach to a running sandbox created by another control plane (team-mode member). */
+  connect(sandbox: SandboxRef): Promise<SandboxRef>;
   /** Replace the egress host rules and credentials of a live sandbox with the resolved profile. */
   applyNetwork(sandbox: SandboxRef, network: ResolvedNetworkProfile, signal?: AbortSignal): Promise<void>;
   exec(sandbox: SandboxRef, command: Command): Promise<ExecResult>;
   snapshot(sandbox: SandboxRef, id: string, name?: string): Promise<SavedSnapshot>;
+  /** Drop local state after transferring ownership. The remote sandbox stays alive. */
+  release?(sandbox: SandboxRef): void;
   destroy(sandbox: SandboxRef): Promise<void>;
   deleteSnapshot(snapshot: SnapshotRef): Promise<void>;
 }

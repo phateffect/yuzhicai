@@ -1,0 +1,12 @@
+# Member role: the same backend region and Team, but snapshots come from the builder over HTTP.
+[backend]
+provider = "aliyun"
+region = "cn-beijing"
+teamId = "replace-with-team-id"
+apiKey = "env:E2B_API_KEY"
+timeoutMs = 1800000
+template = "replace-with-template-id"
+
+[server]
+url = "https://builder.example.com"
+token = "env:YZC_SERVER_TOKEN"

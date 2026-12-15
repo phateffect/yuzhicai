@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Backend, Command, SandboxRef, SavedSnapshot } from "../backends/types.js";
-import { backendTemplateRef, phaseNetworkProfile, type Config, type ProjectSpec } from "../config/schema.js";
+import { templateFingerprint } from "../backends/e2b/template.js";
+import { backendTemplateRef, phaseNetworkProfile, aliyunTemplateSpec, type Config, type ProjectSpec } from "../config/schema.js";
 import type { SnapshotDescriptor } from "../core/descriptors.js";
 import { ProviderError, YuzhicaiError } from "../core/errors.js";
 import type { AppDatabase } from "../db/database.js";
@@ -13,7 +14,7 @@ import {
 } from "../db/snapshots.js";
 import { JobLogger } from "../jobs/logger.js";
 import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.js";
-import { reusableHead, snapshotSource } from "../snapshots/source.js";
+import { reusableHead, snapshotMetadata } from "../snapshots/source.js";
 import { safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 import { hostsInitialization, workspaceCommands } from "./commands.js";
 import { phaseEnvironment, shellInitialization } from "./environment.js";
@@ -25,6 +26,8 @@ export interface PrepareEngineOptions {
   jobsDir: string;
   env?: SecretEnvironment;
   signal?: AbortSignal;
+  /** Recorded in snapshot metadata: who owns the build. Defaults to standalone. */
+  preparedBy?: "builder" | "standalone";
 }
 
 export interface PrepareOptions {
@@ -49,8 +52,10 @@ export class PrepareEngine {
     const backendId = backendSpec.provider;
     const profile = phaseNetworkProfile(config, projectId, "snapshot");
     const backend = this.options.backend(backendId);
-    const source = snapshotSource(project, backendSpec);
     const template = backendTemplateRef(backendSpec);
+    // The builder's own template/image identity: a managed build fingerprint, or the Template ID.
+    const build = aliyunTemplateSpec(backendSpec);
+    const templateIdentity = build ? templateFingerprint(build) : template;
     const jobId = randomUUID();
     const lease = createLease("prepare", `${projectId}:${backendId}`, jobId);
     if (!acquireLease(this.options.db, lease)) {
@@ -77,7 +82,9 @@ export class PrepareEngine {
       secrets = networkSecretValues(network);
       const env = phaseEnvironment(this.options.config, projectId, "snapshot", network);
       const logger = new JobLogger(this.options.jobsDir, jobId, secrets);
-      const previous = prepareOptions.clean ? undefined : reusableHead(this.options.db, projectId, backendId, source, Date.now());
+      const candidate = prepareOptions.clean ? undefined : reusableHead(this.options.db, projectId, backendId, Date.now());
+      // A template or image change forces a clean prepare even without fingerprints (ADR-0016).
+      const previous = candidate && snapshotMetadata(candidate).templateIdentity === templateIdentity ? candidate : undefined;
       const sandboxOptions = {
         network, env, sessionLabel: `yzc-prepare-${jobId}`,
         ...(this.options.signal ? { signal: this.options.signal } : {}),
@@ -121,7 +128,11 @@ export class PrepareEngine {
         id: snapshotId, projectId, backendId,
         templateRef: previous?.templateRef ?? sandbox.templateRef ?? template,
         gitCommit: commit, createdAt, providerSnapshotRef: nativeSnapshot.ref, expiresAt: nativeSnapshot.expiresAt ?? null,
-        status: "pending", metadata: JSON.stringify({ source, workspace: project.workspace, prepareJobId: jobId }),
+        status: "pending", metadata: JSON.stringify({
+          workspace: project.workspace, prepareJobId: jobId, templateIdentity,
+          preparedBy: this.options.preparedBy ?? "standalone",
+          ...(project.branch ? { branch: project.branch } : {}),
+        }),
       }).id;
       if (this.options.signal?.aborted) throw new YuzhicaiError("Prepare cancelled", 130, "Retry when ready.");
 

@@ -68,16 +68,14 @@ export async function runCli(
     .option("--network <profile>", "network profile for both phases")
     .option("--authorization <name>", "authorization used while preparing the snapshot (repeatable)", collect, [])
     .option("--runtime-authorization <name>", "authorization available in restored sandboxes (repeatable)", collect, [])
-    .option("--trusted", "allow the project to use authorizations")
     .action(async (repository: string, commandOptions: {
-      id?: string; network?: string; branch?: string; authorization: string[]; runtimeAuthorization: string[]; trusted?: boolean;
+      id?: string; network?: string; branch?: string; authorization: string[]; runtimeAuthorization: string[];
     }) => {
       const current = await getRuntime(program.opts());
       const id = commandOptions.id ?? projectIdFromRepository(repository);
       const project: ProjectSpec = {
         repository,
         enabled: true,
-        trusted: Boolean(commandOptions.trusted),
         ...(commandOptions.network ? { network: commandOptions.network } : {}),
         ...(commandOptions.branch ? { branch: commandOptions.branch } : {}),
         snapshot: { authorizations: commandOptions.authorization, envs: {} },
@@ -153,7 +151,7 @@ export async function runCli(
   program.command("resolve <project>").description("print the latest ready snapshot descriptor").action(async (project: string) => {
     const current = await getRuntime(program.opts());
     output.info(`resolving ${project}`);
-    output.data(current.core.resolve(project));
+    output.data(await current.core.resolve(project));
   });
 
   for (const [name, description] of [["pin", "protect a snapshot from GC"], ["unpin", "remove snapshot GC protection"]] as const) {
@@ -179,17 +177,21 @@ export async function runCli(
 
   program.command("run <project> [command...]")
     .description("run a foreground command, or deliver a detached sandbox when supported")
-    .option("--ref <ref>", "branch, tag or commit")
+    .option("--ref <ref>", "branch, tag or commit (standalone only)")
+    .option("--branch <branch>", "member mode: check out this branch in the delivered sandbox")
+    .option("--new-branch <branch>", "member mode: create this sandbox-local branch from --branch")
     .option("--network <profile>", "host rules for the restored sandbox, replacing the project's profile")
     .option("--fail-if-missing", "do not prepare a missing snapshot")
     .option("--no-pty", "run without a pseudo-terminal")
     .option("--detach", "deliver a sandbox that survives this process")
     .addHelpText("after", "\nExamples:\n  yzc run kt-mixer -- ./gradlew check\n  yzc run kt-mixer --ref feature/foo -- pi\n  yzc run kt-mixer --no-pty -- bash\n  yzc run kt-mixer --detach --json")
-    .action(async (project: string, argv: string[], commandOptions: { ref?: string; network?: string; failIfMissing?: boolean; detach?: boolean; pty?: boolean }) => {
+    .action(async (project: string, argv: string[], commandOptions: { ref?: string; branch?: string; newBranch?: string; network?: string; failIfMissing?: boolean; detach?: boolean; pty?: boolean }) => {
       const current = await getRuntime(program.opts());
       const launchOptions = {
         project,
         ...(commandOptions.ref ? { ref: commandOptions.ref } : {}),
+        ...(commandOptions.branch ? { branch: commandOptions.branch } : {}),
+        ...(commandOptions.newBranch ? { newBranch: commandOptions.newBranch } : {}),
         ...(commandOptions.network ? { network: commandOptions.network } : {}),
         ifMissing: commandOptions.failIfMissing ? "fail" as const : "prepare" as const,
       };
@@ -223,6 +225,32 @@ export async function runCli(
     const registry = new BackendRegistry(() => current.config, current.db, current.env);
     output.data({ ...spec, capabilities: registry.get(spec.provider).capabilities() });
   });
+
+  program.command("serve")
+    .description("run the builder server: scheduled snapshot builds and HTTP sandbox delivery")
+    .addHelpText("after", "\nRequires [server] listen in config.toml; members point [server] url at it.")
+    .action(async () => {
+      const current = await getRuntime(program.opts());
+      const { startBuilderServer } = await import("../server/serve.js");
+      const instance = await startBuilderServer({
+        paths: current.paths,
+        config: current.config,
+        db: current.db,
+        ...(current.env ? { env: current.env } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+        onError: (name, error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          stderr.write(`build failed for ${name}: ${message}\n`);
+        },
+      });
+      output.info(`builder server listening on ${current.config.server!.listen}`);
+      await new Promise<void>((resolve) => {
+        const stop = () => { void instance.close().then(() => resolve()); };
+        if (options.signal?.aborted) stop();
+        else options.signal?.addEventListener("abort", stop, { once: true });
+      });
+      output.info("builder server stopped");
+    });
 
   program.command("jobs").description("list jobs").action(async () => {
     const current = await getRuntime(program.opts());

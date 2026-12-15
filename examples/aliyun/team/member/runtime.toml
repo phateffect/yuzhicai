@@ -1,0 +1,11 @@
+# The member declares the same project key as the builder; the build configuration is the builder's.
+[projects.kt-mixer]
+repository = "https://git.leyantech.com/team/kt-mixer.git"
+branch = "main"
+
+# No snapshot-phase authorizations: members do not prepare.
+[projects.kt-mixer.snapshot]
+authorizations = []
+
+[projects.kt-mixer.runtime]
+authorizations = ["nexus"]

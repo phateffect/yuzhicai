@@ -149,10 +149,11 @@ describe("parseConfig", () => {
   });
 
   it("accepts an existing Template ID, a single size and literal or referenced AccessKey IDs", () => {
+    const syntheticId = "LTAI" + "0".repeat(20);
     const backend = parseConfig({
-      backend: aliyun("tmpl-existing", { aliyunAccessKeyId: "LTAI5tExampleAccessKeyId" }),
+      backend: aliyun("tmpl-existing", { aliyunAccessKeyId: syntheticId }),
     }).backend as AliyunBackendSpec;
-    expect(backend.aliyunAccessKeyId).toBe("LTAI5tExampleAccessKeyId");
+    expect(backend.aliyunAccessKeyId).toBe(syntheticId);
     expect(backendTemplateRef(backend)).toBe("tmpl-existing");
     expect(aliyunTemplateSpec(backend)).toBeUndefined();
 
@@ -288,22 +289,20 @@ describe("parseConfig", () => {
     expect(() => parseConfig({ projects: { "../app": project() } })).toThrow(/project ID/i);
   });
 
-  it("validates phase references, runtime availability and trust at config load", () => {
+  it("validates phase references and runtime availability at config load", () => {
     const authorizations = { gitlab: { ...gitlab, availableInRuntime: true }, nexus };
     const select = (snapshot: string[], runtime: string[]) => ({
       authorizations,
-      projects: { app: project({ trusted: true, snapshot: { authorizations: snapshot, envs: {} }, runtime: { authorizations: runtime, envs: {} } }) },
+      projects: { app: project({ snapshot: { authorizations: snapshot, envs: {} }, runtime: { authorizations: runtime, envs: {} } }) },
     });
     expect(() => parseConfig(select(["missing"], []))).toThrow(/app.*unknown authorization.*snapshot.*missing/i);
     expect(() => parseConfig(select([], ["missing"]))).toThrow(/runtime.*missing/i);
-    expect(() => parseConfig({ authorizations: { gitlab }, projects: { app: project({ trusted: true, runtime: { authorizations: ["gitlab"], envs: {} } }) } }))
+    expect(() => parseConfig({ authorizations: { gitlab }, projects: { app: project({ runtime: { authorizations: ["gitlab"], envs: {} } }) } }))
       .toThrow(/gitlab.*not available at runtime/i);
-    const untrusted = { authorizations, projects: { app: project({ snapshot: { authorizations: ["nexus"], envs: {} } }) } };
-    expect(() => parseConfig(untrusted)).toThrow(/trusted.*snapshot/i);
-    const runtimeOnly = parseConfig({ authorizations, projects: { app: project({ trusted: true, runtime: { authorizations: ["nexus"], envs: {} } }) } });
+    // ADR-0017: authorizations attach without a trust flag; a legacy trusted key is tolerated and ignored.
+    const runtimeOnly = parseConfig({ authorizations, projects: { app: project({ trusted: false, runtime: { authorizations: ["nexus"], envs: {} } }) } });
     expect(runtimeOnly.projects.app?.snapshot).toEqual({ authorizations: [], envs: {} });
-    runtimeOnly.projects.app!.trusted = false;
-    expect(() => phaseNetworkProfile(runtimeOnly, "app", "runtime")).toThrow(/trusted.*runtime/i);
+    expect(phaseNetworkProfile(runtimeOnly, "app", "runtime").authorization?.[0]?.host).toBe("nexus.example.test");
   });
 
   it("rejects conflicting headers between the authorizations of one phase", () => {

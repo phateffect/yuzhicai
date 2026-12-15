@@ -8,7 +8,9 @@ A mise-native development environment snapshot manager. yuzhicai prepares a Git 
 
 The standalone P1–P2 implementation is present: project/config management, clean/incremental prepare, SQLite jobs and leases, snapshot publication/retention/GC, resolve, run orchestration, JSON CLI and doctor. A configuration is three TOML files: `config.toml` for the backend and prepare behaviour, `authorizations.toml` for credential references and `runtime.toml` for projects.
 
-Aliyun E2B is the only backend. It supports prepare, snapshot restore, foreground commands and GC, and replaces a sandbox's credentials on delivery. Agent Sandbox endpoints support exact-host HTTPS header injection. The live Aliyun contract is opt-in and remains unverified. PTY and detached delivery are unavailable through this adapter; `yzc run --detach` fails closed rather than returning an unusable descriptor. HTTP Server Mode and scheduling are outside this implementation. See [capability validation](docs/capability-validation.md).
+Aliyun E2B is the only backend. It supports prepare, snapshot restore, foreground commands and GC, and replaces a sandbox's credentials on delivery. Agent Sandbox endpoints support exact-host HTTPS header injection. The live Aliyun contract is opt-in and remains unverified. PTY and detached delivery are unavailable through this adapter; `yzc run --detach` fails closed rather than returning an unusable descriptor. See [capability validation](docs/capability-validation.md).
+
+Team mode is implemented ([ADR-0015](docs/adr/0015-team-mode-builder-server.md), [ADR-0016](docs/adr/0016-drop-snapshot-source-fingerprint.md), [ADR-0017](docs/adr/0017-always-trusted-projects.md)): `yzc serve` builds snapshots on a schedule and delivers prepared, credential-free sandboxes over HTTP; a member configuration's `yzc run` requests a sandbox from the builder, connects with the member's own team key and applies the member's runtime phase. The Aliyun adapter keeps `sandboxReconnection` disabled pending verified cross-key evidence and an explicit capability update. Running the contracts does not change the adapter. Snapshot reuse no longer compares a source fingerprint ([ADR-0016](docs/adr/0016-drop-snapshot-source-fingerprint.md)), and projects no longer carry a `trusted` flag ([ADR-0017](docs/adr/0017-always-trusted-projects.md)).
 
 ## Requirements
 
@@ -74,6 +76,36 @@ node dist/cli/main.js --config examples/aliyun/config.toml run mise --no-pty -- 
 ```
 
 Aliyun templates work without host rules. Path filtering is unavailable through this adapter. Snapshot expiry is recorded conservatively using the documented seven-day default. [Aliyun Snapshot documentation](https://help.aliyun.com/zh/agent-sandbox/snapshots)
+
+### Server role
+
+`[server]` in `config.toml` selects the team-mode role. A builder listens; a member points at one.
+
+```toml
+# builder: config.toml
+[server]
+listen = "127.0.0.1:7080"
+token = "env:YZC_SERVER_TOKEN"
+```
+
+```toml
+# member: config.toml
+[server]
+url = "https://builder.example.com"
+token = "env:YZC_SERVER_TOKEN"
+```
+
+`token` is always an `env:` reference — both sides read the same deployment secret. Plain `http://` is accepted only for loopback hosts. `yzc serve` runs the builder: it builds every enabled project on its `schedule` (default `1d`, minimum `1h`, the interval must stay inside the provider snapshot lifetime) and answers the delivery API. Members use `resolve` and `run`. The core rejects local build, prepare, snapshot listing, pinning and garbage collection in member mode.
+
+The delivery API, behind the bearer token:
+
+| Method | Path | Behavior |
+|---|---|---|
+| GET | `/healthz` | Liveness probe, no authentication |
+| GET | `/projects/{name}` | Project info and head metadata (commit, branch, builtAt, expiry, preparedBy) |
+| POST | `/projects/{name}/sandboxes` | Deliver a prepared sandbox: `{branch?, newBranch?}` → `{sandboxId, workspace, branch, commit, snapshotRef}` |
+
+Delivery restores the builder's head, fetches, checks out `branch` (or creates `newBranch` sandbox-locally from it — it is never pushed), runs `mise install` and the project's `prepare` task with build-grade access, clears every credential and returns the running sandbox. The builder queues builds and deliveries per project. Total concurrency follows the lower of the global and backend limits. Each request gets a separate sandbox. Before handover, a failure or disconnect triggers cleanup. Internal errors stay in the builder job records. Handover preserves host restrictions while removing credentials. The member takes ownership on success.
 
 ### Build an image and templates
 
@@ -185,7 +217,6 @@ The optional `env` table holds non-secret variables for each project phase that 
 [projects.kt-mixer]
 repository = "https://git.leyantech.com/team/kt-mixer.git"
 branch = "main"
-trusted = true
 
 [projects.kt-mixer.snapshot]
 authorizations = ["gitlab", "nexus"]
@@ -195,7 +226,7 @@ authorizations = ["nexus"]
 envs = { MISE_LOG_LEVEL = "info" }
 ```
 
-Each phase lists `authorizations` by name and may add literal, non-secret `envs`. `trusted = true` is required for any phase that selects an authorization, because project commands can make requests using these credentials. Two selected recipes cannot set the same header for the same host; header names are compared case-insensitively.
+Each phase lists `authorizations` by name and may add literal, non-secret `envs`. Authorizations enter a project only by explicit attachment to a phase ([ADR-0017](docs/adr/0017-always-trusted-projects.md)): a project's commands can reach exactly the hosts the operator attached, and nothing else. A legacy `trusted` key in `runtime.toml` is tolerated and ignored. Two selected recipes cannot set the same header for the same host; header names are compared case-insensitively.
 
 Values merge in this order: `[defaults.env]`, each selected `authorization.<name>.env` in the phase's `authorizations` order, then the phase's `envs`, with later values overriding earlier ones. `NO_PROXY` and `no_proxy` are calculated after this merge for each phase and include `localhost`, `127.0.0.1`, the phase's effective header-injection hosts and any extra entries from the merged values. All values must be non-secret literals; `env:` references are rejected. [mise shell setup](https://mise.jdx.dev/shell-setup.html)
 
@@ -207,6 +238,8 @@ A delivered sandbox is refreshed in four steps:
 4. The sandbox is delivered with the runtime environment: `yzc run` starts the command through `mise exec`, and a Bash, Zsh or POSIX login shell opened in the sandbox loads the runtime variables and starts in the project workspace.
 
 A project can therefore keep Git access for its preparation while the sandboxes it delivers only reach the hosts in `runtime.authorizations`. If `--network` selects another profile, its host rules replace the project's at step 3.
+
+Member mode replaces steps 1–2 with a builder request: the builder restores its head, checks out the requested branch (or creates a sandbox-local branch from it), runs `mise install` and the project's `prepare` task with build-grade access, clears every credential and returns the running sandbox. The member connects with their own team key, applies step 3 from their own configuration, initializes the shell and runs the command. Members need no Git or Nexus credentials at all; pushing code from a sandbox is the member's own choice via their runtime authorizations.
 
 Aliyun Agent Sandbox applies exact-host HTTPS port 443 rules. The adapter clears the rules before taking a snapshot, and clears and reapplies them when a sandbox is delivered, so credentials rotate without rebuilding a snapshot. If a deployment rejects port-qualified rules, `headerInjection = "host"` under `[backend]` selects exact-domain rules that cover HTTPS 443 and plain HTTP 80. On supported templates, prepare imports the platform CA into a writable project JDK trust store for authenticated Java requests. [Aliyun credential injection](https://help.aliyun.com/zh/agent-sandbox/credential-injection/) [Aliyun certificate trust](https://help.aliyun.com/zh/agent-sandbox/credential-usage-limits)
 
@@ -221,7 +254,7 @@ sops exec-env secrets.enc.yaml 'node dist/cli/main.js prepare --all'
 Project management:
 
 ```bash
-node dist/cli/main.js add https://git.example.com/team/app.git --authorization gitlab --runtime-authorization nexus --trusted
+node dist/cli/main.js add https://git.example.com/team/app.git --authorization gitlab --runtime-authorization nexus
 node dist/cli/main.js ls
 node dist/cli/main.js inspect app
 node dist/cli/main.js rm app
@@ -278,6 +311,16 @@ node dist/cli/main.js run app --detach --json
 
 The Aliyun adapter does not document a sandbox lifetime independent of its client, external reconnection or persistent authentication, so this command returns `UnsupportedCapabilityError`. yuzhicai does not add a daemon, supervisor or process proxy to simulate detached lifetime.
 
+Member mode (`[server] url` configured) changes the first half of `yzc run`:
+
+```bash
+node dist/cli/main.js run app --branch main -- sh
+node dist/cli/main.js run app --branch main --new-branch feature/x -- bash
+node dist/cli/main.js resolve app --json   # the builder's head metadata
+```
+
+The CLI requests a sandbox from the builder, connects to it with the member's own team key, applies the member's runtime phase, initializes the shell and runs the command; the sandbox is destroyed when the command exits. No snapshot-phase credentials are resolved on the member. `--ref` is unavailable in member mode (branch heads only) and `--detach` keeps failing closed. Member `connect` requires the `sandboxReconnection` capability: it fails closed until the [team-mode prerequisite contracts](docs/capability-validation.md) pass.
+
 Diagnostics:
 
 ```bash
@@ -316,6 +359,8 @@ The default contract command reports real tests as not requested. It is not evid
 YZC_RUN_ALIYUN_CONTRACT=1 mise exec -- pnpm exec vitest run tests/contract
 ```
 
+The team-mode prerequisite contracts additionally use `YZC_E2B_MEMBER_API_KEY` when set — a second key of the same Team; otherwise they reuse `E2B_API_KEY`, which exercises the mechanics but is not cross-key evidence.
+
 ## Security and lifecycle
 
 - Only complete prepares can publish a snapshot; failed or older results cannot replace a newer head.
@@ -325,8 +370,8 @@ YZC_RUN_ALIYUN_CONTRACT=1 mise exec -- pnpm exec vitest run tests/contract
 - yuzhicai never handles the local engine's registry password. Template registry authentication is resolved before API access and excluded from fingerprints and tags.
 - SQLite transactions and renewable leases coordinate independent CLI processes. Publication verifies the prepare lease inside the transaction.
 - GC claims snapshots in SQLite after rechecking heads, pins, live leases and delivered sandboxes. A claimed snapshot is unavailable for pinning or restore, and a later GC can retry failed deletion.
-- Prepare, resolve and run reuse snapshots whose recorded source matches the current project, template, region and Team. Legacy snapshots under the current backend stay listed and pinnable. Run `yzc prepare <project>` once if a head predates source tracking or was prepared with a prebuilt Template ID before region and Team were recorded.
-- Project trust applies to every phase that selects an authorization, including a run-time `--network` override.
+- Prepare, resolve and run reuse the latest ready, unexpired head per project and backend; provenance metadata is informational only ([ADR-0016](docs/adr/0016-drop-snapshot-source-fingerprint.md)). The builder itself falls back to a clean prepare when its stored `templateIdentity` no longer matches the configured template or image.
+- Authorizations enter a project only by explicit attachment to one of its phases ([ADR-0017](docs/adr/0017-always-trusted-projects.md)); the legacy `trusted` key is ignored. A run-time `--network` override replaces host rules only.
 - Committing runs the official gitleaks `gitleaks-system` pre-commit hook (pinned `v8.30.1` in `.pre-commit-config.yaml`) against staged changes with the mise-installed binary and redacted output; first install clones the hook repository from GitHub. `mise run secrets:scan` scans the whole Git history, and `.gitleaksignore` holds only the exact commit fingerprints of the two synthetic AccessKey fixtures in the unit-test history. A newly staged secret is always flagged; rewriting historical lines that contain the fixture requires a conscious `gitleaks:allow` comment or a new fingerprint entry.
 - Snapshot files are sensitive artifacts even when the runtime network profile is public.
 - No Git push, SSH private keys, plaintext guest tokens, TLS-verification bypass, Shogun dependency or resident server is used.

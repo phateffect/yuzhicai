@@ -22,9 +22,9 @@ export function checkoutCommand(ref: string): string[] {
   return ["git", "checkout", "--detach", ref];
 }
 
-export function miseCommands(project: ProjectSpec): string[][] {
+export function miseCommands(_project: ProjectSpec): string[][] {
   return [
-    ...(project.trusted ? [["mise", "--yes", "trust"]] : []),
+    ["mise", "--yes", "trust"],
     ["mise", "install"],
     ["mise", "run", "prepare"],
   ];
@@ -68,21 +68,34 @@ export function hostsInitialization(hosts: Record<string, string[]> | undefined,
   };
 }
 
-/**
- * Git and mise steps for a workspace. A clean prepare clones; an incremental one refreshes. A
- * restored sandbox without runtime Git access keeps the commit captured by its snapshot.
- */
+type WorkspaceSource =
+  | { clone: true }
+  | { clone: false; ref?: string }
+  | { delivery: true; branch: string | undefined; newBranch: string | undefined; base: string | undefined };
+
+/** Always refresh origin from current configuration. Plain delivery keeps the built commit. */
 export function workspaceCommands(
   project: ProjectSpec,
-  source: { clone: true } | { clone: false; ref?: string; refresh?: boolean },
+  source: WorkspaceSource,
   aliyunCredentials = false,
 ): Command[] {
   const cwd = project.workspace!;
-  const git: Command[] = source.clone
-    ? [{ argv: ["mkdir", "-p", posix.dirname(cwd)] }, { argv: cloneCommand(project) }]
-    : source.refresh === false
-      ? []
-      : [{ argv: fetchCommand(), cwd }, { argv: source.ref ? checkoutCommand(source.ref) : resetCommand(project), cwd }];
+  const git: Command[] = [];
+  if ("clone" in source && source.clone) {
+    git.push({ argv: ["mkdir", "-p", posix.dirname(cwd)] }, { argv: cloneCommand(project) });
+  } else {
+    git.push({ argv: ["git", "remote", "set-url", "origin", project.repository], cwd }, { argv: fetchCommand(), cwd });
+    if ("delivery" in source) {
+      const { branch, newBranch, base } = source;
+      if (newBranch) {
+        git.push({ argv: ["git", "checkout", "-B", newBranch, base ? `origin/${base}` : "origin/HEAD"], cwd });
+      } else if (branch) {
+        git.push({ argv: ["git", "checkout", "-B", branch, `origin/${branch}`], cwd });
+      }
+    } else {
+      git.push({ argv: source.ref ? checkoutCommand(source.ref) : resetCommand(project), cwd });
+    }
+  }
   const mise = miseCommands(project).map((argv): Command => ({ argv, cwd }));
   if (aliyunCredentials) mise.splice(-1, 0, { argv: aliyunJavaTrust, cwd, label: "trust Aliyun egress CA in project JDK" });
   return [...git, ...mise];

@@ -417,9 +417,7 @@ prepare 必须：
 
 mise 配置和 prepare task 都是可执行代码。
 
-只有受信任、经过授权的项目（`trusted = true`）才能选用命名认证。
-
-yuzhicai 可以在明确授权的项目上执行 mise trust，但不能无条件信任所有项目。
+凭证进入项目的唯一途径是配置作者把命名认证显式挂载到项目的某个阶段（ADR-0017）。项目不再有 `trusted` 开关：旧配置中的 `trusted` 键被容忍并忽略。`mise --yes trust` 在每次 prepare 中无条件执行；挂载了哪些认证，项目的构建脚本就只能使用哪些凭证。
 
 ---
 
@@ -525,7 +523,6 @@ Header 值可以是：
 ```toml
 [projects.kt-mixer]
 repository = "https://git.example.com/team/kt-mixer.git"
-trusted = true
 
 [projects.kt-mixer.snapshot]
 authorizations = ["gitlab", "nexus"]
@@ -538,7 +535,7 @@ authorizations = ["nexus"]
 
 `availableInRuntime` 默认为 `false`：认证默认只能在预热（snapshot 阶段）使用，设为 `true` 后项目才能在 runtime 阶段选用。
 
-Network Profile 只声明主机规则（`allowed`、`denied`、`paths`），不能声明凭证或 `env`。创建或恢复 Sandbox 时，合并该阶段选中的认证与 Network Profile 的主机规则；同一主机上重复的 Header 拒绝配置，Header 名称比较忽略大小写。任何选用认证的阶段都要求项目显式信任 `trusted = true`，运行时的 Network Profile 覆盖不改变这一要求。
+Network Profile 只声明主机规则（`allowed`、`denied`、`paths`），不能声明凭证或 `env`。创建或恢复 Sandbox 时，合并该阶段选中的认证与 Network Profile 的主机规则；同一主机上重复的 Header 拒绝配置，Header 名称比较忽略大小写。认证进入项目的唯一方式是显式挂载（ADR-0017）；旧配置中的 `trusted` 键被容忍并忽略，运行时的 Network Profile 覆盖不改变这一规则。
 
 ### 10.5 Secret Resolution
 
@@ -745,7 +742,7 @@ Cleanup Temporary Sandbox
 
 ### 12.3 Incremental Prepare
 
-默认优先复用最新有效 Snapshot。Prepare、Resolve 和 Run 都会检查快照记录的来源是否与当前配置匹配。来源包含仓库、分支、工作目录、项目的 mise 信任状态、Driver、模板、地域和 Team。当前 Backend 的旧快照仍可列出和 pin。缺少可验证来源的快照需要重新 prepare 才能恢复。
+默认复用最新有效 Snapshot（ADR-0016）：不再做来源指纹校验，构建配置只有一个权威（构建者配置）。快照元数据保留信息性来源——分支、commit、构建时间与 `templateIdentity`（托管构建指纹或 Template ID）。构建者自身的模板或镜像变化使 `templateIdentity` 不再匹配，下一次 prepare 自动转为全量重建；成员配置漂移不再被检测，服务端响应即权威。当前 Backend 的旧快照仍可列出和 pin。
 
 ```text
 Restore Latest Snapshot
@@ -883,12 +880,13 @@ Snapshot Descriptor 不包含真实凭证。
 yzc run kt-mixer -- ./gradlew check
 yzc run kt-mixer --ref feature/foo -- pi
 yzc run kt-mixer --network public --no-pty -- sh
+yzc run kt-mixer --branch main --new-branch feature/x -- bash   # 成员模式
 ```
 
 流程：
 
 1. Resolve 最新有效 Snapshot。
-2. 以 snapshot 阶段选中的认证与 Network Profile Restore 独立 Sandbox。两个阶段的信任与凭证引用在解析凭证和首次预热之前完成校验。
+2. 以 snapshot 阶段选中的认证与 Network Profile Restore 独立 Sandbox。两个阶段的凭证引用在解析凭证和首次预热之前完成校验。
 3. Git Fetch，并更新到最新的默认分支；给出 `--ref` 时 Checkout 指定的 branch、tag 或 commit。
 4. 执行 mise install。
 5. 执行 mise run prepare。
@@ -900,6 +898,8 @@ yzc run kt-mixer --network public --no-pty -- sh
 11. 返回 command exit code。
 
 预热所需的访问（例如私有 Git 仓库）因此只存在于刷新过程，交付的 Sandbox 只保留 runtime 阶段的访问。
+
+成员模式（`[server] url` 指向构建者）改为：`run` 请求构建者交付一个已 prepare、零凭证的 Sandbox（`--branch`/`--new-branch` 作为交付参数，`--ref` 不可用），用成员自己的 Team key 连接，注入成员自己的 runtime 阶段，初始化 Shell 后执行命令；退出时销毁。构建级凭证只存在于构建者配置；成员机器不需要 Git 或 Nexus 权限。`--detach` 与 PTY 仍按能力验证状态关闭。
 
 如果没有可用 Snapshot，默认触发首次预热，或根据调用参数明确失败。初始化或命令执行被取消时，清理临时 Sandbox。
 
@@ -1000,7 +1000,7 @@ yzc ls
 yzc inspect kt-mixer
 ```
 
-`add` 把项目写入 `runtime.toml`。`--authorization` 与 `--runtime-authorization` 分别为 snapshot 和 runtime 阶段选用认证，`--trusted` 授予信任，`--network` 选择主机规则 Profile。
+`add` 把项目写入 `runtime.toml`。`--authorization` 与 `--runtime-authorization` 分别为 snapshot 和 runtime 阶段选用认证，`--network` 选择主机规则 Profile。
 
 ### 15.2 Prepare
 
@@ -1082,52 +1082,31 @@ doctor 应检查：
 
 ---
 
-## 16. Server Mode
+## 16. Team Mode（构建者服务器）
 
-Server Mode 是后续能力，不是 CLI 独立使用的前提。
+ADR-0015 取代了原 Server Mode 非目标：一套代码、两种角色。快照只由构建者生产；成员通过 HTTP 获取已准备好的 Sandbox。
 
 ```bash
-yzc server
+yzc serve   # 要求 config.toml 声明 [server] listen
 ```
 
-Server 与 CLI 复用相同 Core。
+构建者与 CLI 复用相同 Core 与 Backend 适配器。认证为部署级 Bearer Token（`[server].token` 的 `env:` 引用）；成员配置声明 `[server] url` 与同一个 Token 引用。仅 HTTPS 暴露（回环地址允许明文 http 用于本地开发）。
 
-提供 REST API 和 OpenAPI 文档。
+实际 API：
 
-建议 API：
+| Method | Path | 说明 |
+|---|---|---|
+| GET | /healthz | 存活探测，无需认证 |
+| GET | /projects/{name} | 项目信息与 head 元数据（commit、分支、构建时间、过期时间、preparedBy） |
+| POST | /projects/{name}/sandboxes | 交付 Sandbox：`{branch?, newBranch?}` → `{sandboxId, workspace, branch, commit, snapshotRef}` |
 
-| Method | Path |
-|---|---|
-| GET | /projects |
-| PUT | /projects/:id |
-| DELETE | /projects/:id |
-| POST | /projects/:id/prepare |
-| GET | /projects/:id/snapshots |
-| GET | /projects/:id/resolve |
-| POST | /projects/:id/run |
-| GET | /jobs/:id |
-| GET | /jobs/:id/logs |
-| GET | /backend |
-| POST | /gc |
+交付语义：restore 最新 head → fetch → checkout 指定分支或从其创建沙箱内新分支（不 push）→ `mise install` + `mise run prepare`（构建者 snapshot 阶段访问）→ 清除全部凭证 → 返回。同一项目的构建与交付排队执行，总并发取全局和 Backend 限制中的较小值。每个请求独占一个 Sandbox。交付前失败或断连时尝试销毁沙箱，内部错误详情保留在构建者任务记录中。清除凭证时保留主机访问限制，成功后由成员接管 Sandbox。
 
-长时间操作使用异步 Job 模式，返回 202 Accepted 和 Job ID。`/projects/:id/run` 仅用于支持 Detached Sandbox 的 Backend；不得通过 HTTP 代理前台命令、stdin/stdout 或 PTY。
+凭证边界：真实凭证只存在于构建者配置（snapshot 阶段）与后端 egress 代理；成员配置只持有 runtime 阶段授权，凭据不经过构建者。响应只携带沙箱与快照引用。构建者只 fetch，不 push；成员推送自己的代码属于用户自己的选择（把自己的 Git 凭证挂进 runtime 阶段）。
 
-Server Mode 应提供：
+成员能力门控：成员连接外来沙箱依赖 `sandboxReconnection` 能力验证（Phase 0 契约：跨 key 连接、成员侧 applyNetwork、定时构建周期）。验证未通过前成员 `run` 失败关闭。
 
-- API Authentication。
-- Project Access Control。
-- Network Profile Access Control。
-- Snapshot Access Control。
-- 持久化 Job 状态。
-- 请求幂等性。
-- 任务取消。
-- 定时调度。
-
-默认监听 localhost。
-
-未经配置认证，不允许直接暴露到外部网络。
-
-不实现 Web UI。
+不实现 Web UI、多租户访问控制、异步 Job API、任务取消与 OpenAPI 文档；这些留待按需引入。
 
 ---
 
@@ -1143,17 +1122,9 @@ Server Mode 应提供：
 0 3 * * * yzc prepare --all
 ```
 
-### 17.2 Server Mode
+### 17.2 Builder Server 调度
 
-后续提供内置定时调度。
-
-支持：
-
-- 全局默认 schedule。
-- Project schedule。
-- 定期增量预热。
-- 定期全量重建。
-- Snapshot expiration-aware refresh。
+已实现（ADR-0015）：内置间隔调度，每个启用项目按 `schedule`（默认 `1d`，最小 `1h`）增量构建；同一项目同时只有一个构建在飞（SQLite prepare lease 兜底），错过的 tick 合并；失败保留旧 head，下个间隔重试。服务器重启后从已存 head 时间戳恢复进度，不立即重建。间隔必须保持在前端快照寿命（7 天）之内，doctor 对超限配置告警。
 
 ### 17.3 Concurrency
 
@@ -1293,11 +1264,7 @@ Project ID 与 Backend ID 组成唯一键。
 
 用户负责提供只读凭证。
 
-Server Mode 下，用户只能访问被授权的：
-
-- Project。
-- Backend。
-- Network Profile。
+Team Mode v1 是单租户：一个部署级 Bearer Token 授权全部项目。成员请求只映射到构建者配置中已声明的项目；未声明的项目名返回 404。多租户访问控制留待按需引入。
 - Snapshot。
 
 不能通过 API 任意扩大凭证权限范围。
@@ -1473,7 +1440,7 @@ yuzhicai/
 
 ### P3 — Cloud Backends
 
-当前优先接入阿里云 E2B，使用 `[backend].provider = "aliyun"`，通过环境变量提供 API Key 和端点。覆盖第二代沙箱的 prepare、快照恢复、前台命令和 GC。快照需要 Team 开通权限。`region` 与 `teamId` 声明地域和 Team；`[backend.template]` 声明 `specs`（或单个 CPU 与内存）和可选 VPC，显式 build 依次构建全部 specs，prepare 默认使用第一项。`[backend.image]` 用内置 Dockerfile 构建镜像并推送到 `tag` 指向的仓库，Template 直接使用该镜像并跳过安装步骤；`[backend.template.env]` 仅在不使用自定义镜像的安装步骤中生效，值为非机密字面量。私有 OCI 仓库使用非机密用户名和环境变量密码引用，密码仅进入认证后的创建请求，不进入 fingerprint 或资源标签，VPC 内仓库复用模板网络。本地构建和推送使用引擎自身的登录：yzc 在构建前确认已登录 `tag` 指向的仓库，不处理引擎的仓库密码，镜像与构建参数也不包含仓库凭证。Docker 推送前用 `jq` 查询登录元数据，配置的凭据助手通过 `list` 返回仓库和用户名。Podman 使用 `login --get-login`。显式 build 创建新版本或等待同配置的在建版本。冷启动 prepare 优先复用匹配的模板，配置或 VPC 变化时按需构建。模板 OpenAPI 使用 `aliyunAccessKeyId` 与 `aliyunAccessKeySecret` 引用的 RAM 凭证。本地别名由资源规格生成，如 `2c8g`。阿里云模板名格式为 `yuzhi-<规格>-YYYYMMDD-<序号>`，日期使用 Asia/Shanghai，同地域、Team、规格和日期下序号从 1 开始递增；旧 `YYYY-MM-DD` 日期版本不参与复用或序号分配。新模板就绪后才更新 SQLite 中的模板 ID。托管 VPC 模板可使用空 Profile，由 VPC 路由、安全组和模板配置控制出网。配置了可选的主机规则时，create 和 restore 会应用这些规则。Agent Sandbox 端点默认将主机 Header 规则应用到 HTTPS 443 端口。若后端显式配置 headerInjection = "host"，规则匹配该主机的 HTTPS 443 和明文 HTTP 80。保存快照前清除注入规则，恢复时重新解析并注入；交付前先清除全部凭证，再只注入 runtime 阶段选中的认证。需要在真实 Provider 环境验证私有 Git clone 和凭证隔离。路径过滤、PTY 和 Detached Run 等待独立验证。
+当前优先接入阿里云 E2B，使用 `[backend].provider = "aliyun"`，通过环境变量提供 API Key 和端点。覆盖第二代沙箱的 prepare、快照恢复、前台命令和 GC。快照需要 Team 开通权限。`region` 与 `teamId` 声明地域和 Team；`[backend.template]` 声明 `specs`（或单个 CPU 与内存）和可选 VPC，显式 build 依次构建全部 specs，prepare 默认使用第一项。`[backend.image]` 用内置 Dockerfile 构建镜像并推送到 `tag` 指向的仓库，Template 直接使用该镜像并跳过安装步骤；`[backend.template.env]` 仅在不使用自定义镜像的安装步骤中生效，值为非机密字面量。私有 OCI 仓库使用非机密用户名和环境变量密码引用，密码仅进入认证后的创建请求，不进入 fingerprint 或资源标签，VPC 内仓库复用模板网络。本地构建和推送使用引擎自身的登录：yzc 在构建前确认已登录 `tag` 指向的仓库，不处理引擎的仓库密码，镜像与构建参数也不包含仓库凭证。Docker 推送前用 `jq` 查询登录元数据，配置的凭据助手通过 `list` 返回仓库和用户名。Podman 使用 `login --get-login`。显式 build 创建新版本或等待同配置的在建版本。冷启动 prepare 优先复用匹配的模板，配置或 VPC 变化时按需构建。模板 OpenAPI 使用 `aliyunAccessKeyId` 与 `aliyunAccessKeySecret` 引用的 RAM 凭证。本地别名由资源规格生成，如 `2c8g`。阿里云模板名格式为 `yuzhi-<规格>-YYYYMMDD-<序号>`，日期使用 Asia/Shanghai，同地域、Team、规格和日期下序号从 1 开始递增；旧 `YYYY-MM-DD` 日期版本不参与复用或序号分配。新模板就绪后才更新 SQLite 中的模板 ID。托管 VPC 模板可使用空 Profile，由 VPC 路由、安全组和模板配置控制出网。配置了可选的主机规则时，create 和 restore 会应用这些规则。Agent Sandbox 端点默认将主机 Header 规则应用到 HTTPS 443 端口。若后端显式配置 headerInjection = "host"，规则匹配该主机的 HTTPS 443 和明文 HTTP 80。保存快照前清除注入规则，恢复时重新解析并注入；standalone 交付前先清除全部凭证，再只注入 runtime 阶段选中的认证；团队模式下构建者交付前清除全部凭证，成员用 `Sandbox.connect` 连接后自行注入自己的 runtime 阶段。需要在真实 Provider 环境验证私有 Git clone 和凭证隔离。路径过滤、PTY 和 Detached Run 等待独立验证。
 
 实现：
 

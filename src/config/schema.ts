@@ -152,6 +152,49 @@ const aliyunBackendSchema = z.strictObject({
 
 const backendSchema = aliyunBackendSchema;
 
+/** Builder servers listen; members call a URL. Both authenticate with an env-referenced bearer token. */
+const serverSchema = z.strictObject({
+  listen: z.string().regex(/^[A-Za-z0-9._-]+:[0-9]{1,5}$/).refine(
+    (value) => Number(value.split(":").at(-1)) <= 65535 && Number(value.split(":").at(-1)) >= 0,
+    "listen port must be between 0 and 65535 (0 picks a free port)",
+  ).optional(),
+  url: z.string().refine((value) => {
+    if (/[\x00-\x20\x7f]/.test(value)) return false;
+    try {
+      const url = new URL(value);
+      const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
+      return (url.protocol === "https:" || (url.protocol === "http:" && loopback)) && !url.username && !url.password;
+    } catch {
+      return false;
+    }
+  }, "server url must be an HTTPS URL (plain http only for loopback hosts), without embedded credentials").optional(),
+  token: secretReferenceSchema,
+}).superRefine((server, context) => {
+  if (server.listen && server.url) {
+    context.addIssue({ code: "custom", path: ["url"], message: "use either listen (builder) or url (member), not both" });
+  } else if (!server.listen && !server.url) {
+    context.addIssue({ code: "custom", path: ["listen"], message: "configure listen (builder) or url (member)" });
+  }
+});
+
+export type ServerSpec = z.output<typeof serverSchema>;
+
+/** The role a configuration plays in team mode, or undefined in standalone mode. */
+export function serverRole(config: Pick<Config, "server">): "builder" | "member" | undefined {
+  if (!config.server) return undefined;
+  return config.server.listen ? "builder" : "member";
+}
+
+/** Parse a build schedule such as `1d`, `12h` or `90m`; the minimum is one hour. */
+export function parseIntervalMs(value: string): number {
+  const match = /^([1-9][0-9]*)(m|h|d)$/.exec(value);
+  const minutes = match ? Number(match[1]) * ({ m: 1, h: 60, d: 24 * 60 } as const)[match[2] as "m" | "h" | "d"] : 0;
+  if (!match || minutes < 60) {
+    throw new ConfigurationError(`Invalid schedule "${value}"; use a duration of at least 1h, such as 12h or 1d`);
+  }
+  return minutes * 60_000;
+}
+
 const headerNameSchema = z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/, "invalid header name");
 const authorizationEnvironment = z.strictObject({ env: literalEnvironmentSchema.optional() });
 
@@ -226,7 +269,8 @@ const projectSchema = z.strictObject({
   branch: z.string().min(1).optional(),
   workspace: z.string().startsWith("/").optional(),
   enabled: z.boolean().default(true),
-  trusted: z.boolean().default(false),
+  /** Accepted for compatibility with older configurations; ADR-0017 removed trust as a gate. */
+  trusted: z.boolean().optional(),
   network: z.string().min(1).optional(),
   schedule: z.string().min(1).optional(),
   cleanSchedule: z.string().min(1).optional(),
@@ -240,6 +284,7 @@ const projectSchema = z.strictObject({
  */
 export const configFileSchema = z.strictObject({
   backend: backendSchema.optional(),
+  server: serverSchema.optional(),
   defaults: defaultsSchema,
   "network-profiles": z.record(z.string().min(1), networkProfileSchema).default({}),
 });
@@ -348,12 +393,6 @@ export function phaseNetworkProfile(
   for (const { host, header } of duplicateAuthorizationHeaders(profile)) {
     throw new ConfigurationError(`Project ${projectId} has duplicate ${header} for host ${host}`);
   }
-  if (!project.trusted && authorization.length) {
-    throw new ConfigurationError(
-      `Project ${projectId} must be explicitly trusted to use authorizations in its ${phase} phase`,
-      `Set trusted = true on [projects.${projectId}] in runtime.toml.`,
-    );
-  }
   return profile;
 }
 
@@ -376,6 +415,14 @@ export function parseConfig(input: unknown): Config {
   for (const [id, project] of Object.entries(config.projects)) {
     projectIdSchema.parse(id);
     project.workspace ??= `/workspace/${id}`;
+    for (const key of ["schedule", "cleanSchedule"] as const) {
+      if (project[key] === undefined) continue;
+      try {
+        parseIntervalMs(project[key]);
+      } catch (error) {
+        throw new ConfigurationError(`Project ${id}: ${(error as ConfigurationError).message}`);
+      }
+    }
     for (const phase of phases) phaseNetworkProfile(config, id, phase);
   }
   if (config.defaults.network && !config["network-profiles"][config.defaults.network]) {

@@ -18,7 +18,7 @@ import {
   type Snapshot,
 } from "../db/snapshots.js";
 import { safeErrorMessage } from "../network/secrets.js";
-import { reusableHead, snapshotMetadata, snapshotSource } from "./source.js";
+import { reusableHead, snapshotMetadata } from "./source.js";
 
 export interface SnapshotServiceOptions {
   db: AppDatabase;
@@ -57,7 +57,7 @@ export class SnapshotService {
     const backend = config.backend;
     if (!backend) throw new Error("No [backend] is configured in config.toml");
     const backendId = backend.provider;
-    const snapshot = reusableHead(db, projectId, backendId, snapshotSource(project, backend), this.#now().getTime());
+    const snapshot = reusableHead(db, projectId, backendId, this.#now().getTime());
     if (!snapshot) {
       throw new YuzhicaiError(
         `No ready snapshot for ${projectId} on ${backendId}`,

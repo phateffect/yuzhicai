@@ -31,6 +31,7 @@ function fixture() {
     commands: { run: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "ok", stderr: "" }) },
   };
   const sdk = {
+    connect: vi.fn().mockResolvedValue(sandbox),
     create: vi.fn().mockResolvedValue(sandbox),
     kill: vi.fn().mockResolvedValue(true),
     deleteSnapshot: vi.fn().mockResolvedValue(true),
@@ -262,4 +263,16 @@ describe("Aliyun E2B", () => {
     expect(new AliyunE2BDriver(spec, env, sdk, { template: vpcTemplate(), ensure: vi.fn() }).capabilities().hostNetworkPolicy).toBe(true);
     expect(() => driver.buildTemplate()).toThrow(/\[backend\.template\]/);
   });
+});
+
+it("releases a local attachment without killing the transferred sandbox", async () => {
+  const { driver, sdk } = fixture();
+  const ref = await driver.create("coding-base", options);
+  driver.release(ref);
+  await expect(driver.exec(ref, { argv: ["true"] })).rejects.toThrow();
+  expect(sdk.kill).not.toHaveBeenCalled();
+  await driver.connect(ref);
+  const [id, connection] = sdk.connect.mock.calls[0]!;
+  expect(id).toBe(ref.id);
+  expect(connection.apiKey).toBe(env.E2B_API_KEY);
 });

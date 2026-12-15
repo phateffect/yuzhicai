@@ -74,6 +74,25 @@ describe("PrepareEngine", () => {
     expect(JSON.stringify(descriptor)).not.toContain("real-canary");
   });
 
+  it("records provenance metadata with preparedBy and branch", async () => {
+    const descriptor = await engine.prepare("app");
+    const metadata = JSON.parse(getSnapshot(db, descriptor.id)?.metadata ?? "{}") as {
+      preparedBy?: string; branch?: string; workspace?: string; prepareJobId?: string;
+    };
+    expect(metadata).toMatchObject({ preparedBy: "standalone", branch: "main", workspace: "/workspace/app" });
+    expect(metadata.prepareJobId).toBeTruthy();
+
+    const builder = new PrepareEngine({
+      db, config,
+      backend: () => backend,
+      jobsDir: join(directory, "jobs"),
+      env: { GIT_TOKEN: "real-canary" },
+      preparedBy: "builder",
+    });
+    const built = await builder.prepare("app", { clean: true });
+    expect(JSON.parse(getSnapshot(db, built.id)?.metadata ?? "{}")).toMatchObject({ preparedBy: "builder", branch: "main" });
+  });
+
   it("restores latest for incremental and creates from template for clean", async () => {
     await engine.prepare("app");
     await engine.prepare("app");

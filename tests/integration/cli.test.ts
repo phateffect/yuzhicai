@@ -12,7 +12,6 @@ import { createDatabase } from "../../src/db/database.js";
 import { insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
 import { createJob } from "../../src/db/jobs.js";
 import { Yuzhicai } from "../../src/core/yuzhicai.js";
-import { snapshotSource } from "../../src/snapshots/source.js";
 import { FakeBackend } from "../helpers/fake-backend.js";
 
 const noAuthorizations = { authorizations: [], envs: {} };
@@ -94,9 +93,7 @@ function seedSnapshot(id = "snapshot-1") {
     insertSnapshot(runtime.db, {
       id, projectId: "app", backendId: "aliyun", providerSnapshotRef: `opaque:${id}`,
       templateRef: "coding-base", gitCommit: "a82f9c1", createdAt: "2026-12-04T00:00:00.000Z",
-      expiresAt: null, status: "pending", metadata: JSON.stringify({
-        source: snapshotSource(runtime.config.projects.app!, runtime.config.backend!),
-      }),
+      expiresAt: null, status: "pending", metadata: "{}",
     });
     publishSnapshot(runtime.db, id);
   };
@@ -276,11 +273,11 @@ describe("yzc CLI", () => {
   it("adds, lists, inspects and removes projects through real TOML updates", async () => {
     await store.update((draft) => { draft.authorizations = { gitlab, nexus }; });
     const added = await invoke([
-      "add", "https://example.test/team/Added%20App.git", "--branch", "main", "--authorization", "gitlab", "--runtime-authorization", "nexus", "--trusted", "--json",
+      "add", "https://example.test/team/Added%20App.git", "--branch", "main", "--authorization", "gitlab", "--runtime-authorization", "nexus", "--json",
     ]);
     expect(added.exitCode).toBe(0);
     expect(JSON.parse(added.stdout).project).toMatchObject({
-      branch: "main", trusted: true, snapshot: { authorizations: ["gitlab"] }, runtime: { authorizations: ["nexus"] },
+      branch: "main", snapshot: { authorizations: ["gitlab"] }, runtime: { authorizations: ["nexus"] },
     });
     const listed = await invoke(["ls", "--json"]);
     expect(JSON.parse(listed.stdout).projects["added-app"].repository).toBe("https://example.test/team/Added%20App.git");
@@ -292,14 +289,14 @@ describe("yzc CLI", () => {
     expect((await invoke(["rm", "added-app"])).exitCode).toBe(0);
     expect((await store.load()).projects["added-app"]).toBeUndefined();
 
-    const untrusted = await invoke(["add", "https://example.test/other.git", "--authorization", "gitlab"]);
-    expect(untrusted.exitCode).toBe(2);
-    expect(untrusted.stderr).toContain("explicitly trusted");
-    expect(untrusted.stderr).toContain("trusted = true");
-    const unavailable = await invoke(["add", "https://example.test/other.git", "--runtime-authorization", "gitlab", "--trusted"]);
+    // ADR-0017: authorizations attach without a trust flag; only runtime availability gates.
+    const withoutTrusted = await invoke(["add", "https://example.test/other.git", "--authorization", "gitlab", "--json"]);
+    expect(withoutTrusted.exitCode).toBe(0);
+    expect(JSON.parse(withoutTrusted.stdout).project.snapshot.authorizations).toEqual(["gitlab"]);
+    const unavailable = await invoke(["add", "https://example.test/other2.git", "--runtime-authorization", "gitlab"]);
     expect(unavailable.exitCode).toBe(2);
     expect(unavailable.stderr).toContain("Authorization gitlab is not available at runtime");
-    expect(Object.keys((await store.load()).projects)).toEqual(["app"]);
+    expect(Object.keys((await store.load()).projects)).toEqual(["app", "other"]);
   });
 
   it("reports configuration errors with the offending field", async () => {

@@ -52,6 +52,11 @@ export class FakeBackend implements Backend {
     return { id: `vm-${this.#nextId++}` };
   }
 
+  async connect(sandbox: SandboxRef): Promise<SandboxRef> {
+    this.operations.push(`connect:${sandbox.id}`);
+    return { id: sandbox.id };
+  }
+
   async applyNetwork(_sandbox: SandboxRef, network: ResolvedNetworkProfile): Promise<void> {
     this.operations.push("apply-network");
     this.appliedNetworks.push(network);

@@ -13,7 +13,7 @@ import {
 /** Split the validated configuration into the three documents that store it. */
 export function configSources(config: Config): Required<ConfigSources> {
   return {
-    config: { backend: config.backend, defaults: config.defaults, "network-profiles": config["network-profiles"] },
+    config: { backend: config.backend, server: config.server, defaults: config.defaults, "network-profiles": config["network-profiles"] },
     authorizations: { authorizations: config.authorizations },
     runtime: { projects: config.projects },
   };
