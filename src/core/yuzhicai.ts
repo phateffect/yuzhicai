@@ -12,7 +12,7 @@ import type { AppDatabase } from "../db/database.js";
 import { createJob, updateJob } from "../db/jobs.js";
 import { acquireLease, createLease, hasActiveLease, keepLeaseAlive, releaseLease, renewLease, type LeaseInput } from "../db/leases.js";
 import { acquireSnapshotRestore } from "../db/snapshots.js";
-import { registerManagedSandbox, updateManagedSandbox } from "../db/sandboxes.js";
+import { getManagedSandbox, listManagedSandboxes, registerManagedSandbox, updateManagedSandbox } from "../db/sandboxes.js";
 import { JobLogger } from "../jobs/logger.js";
 import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.js";
 import { buildImage, imageBuildPlan, type ImageBuildOptions, type ImageBuildPlan, type ImageBuildResult } from "../images/base.js";
@@ -21,6 +21,7 @@ import { PrepareEngine, type PrepareOptions } from "../prepare/engine.js";
 import { workspaceCommands } from "../prepare/commands.js";
 import { phaseEnvironment, shellInitialization } from "../prepare/environment.js";
 import { SnapshotService, type GCOptions, type GCResult } from "../snapshots/service.js";
+import { refArgument } from "../server/delivery.js";
 import { BuilderClient } from "../server/client.js";
 import type { SandboxDescriptor, SnapshotDescriptor } from "./descriptors.js";
 import { ProviderError, UnsupportedCapabilityError, YuzhicaiError } from "./errors.js";
@@ -40,13 +41,15 @@ export interface YuzhicaiOptions {
 export interface LaunchOptions {
   project: string;
   ref?: string;
-  /** Member mode: check out this branch at its remote state in the delivered sandbox. */
+  /** Create or member mode: check out this branch at its remote state in the delivered sandbox. */
   branch?: string;
-  /** Member mode: create this sandbox-local branch from `branch` (or the project branch). */
+  /** Create or member mode: create this sandbox-local branch from `branch` (or the project branch). */
   newBranch?: string;
   network?: string;
   ifMissing?: "prepare" | "fail";
 }
+
+type LaunchMode = "run" | "detach" | "create";
 
 export interface BuildOptions {
   /** Build only the image declared in [backend.image]. */
@@ -302,7 +305,17 @@ export class Yuzhicai {
     }
   }
 
-  async detach(options: LaunchOptions): Promise<SandboxDescriptor> {
+  create(options: Omit<LaunchOptions, "ref">): Promise<SandboxDescriptor> {
+    if (options.branch !== undefined) refArgument(options.branch, "branch");
+    if (options.newBranch !== undefined) refArgument(options.newBranch, "newBranch");
+    return this.#deliver(options, "create");
+  }
+
+  detach(options: LaunchOptions): Promise<SandboxDescriptor> {
+    return this.#deliver(options, "detach");
+  }
+
+  async #deliver(options: LaunchOptions, mode: "create" | "detach"): Promise<SandboxDescriptor> {
     this.#project(options.project);
     const provider = this.#backendSpec().provider;
     const capabilities = this.#backend().capabilities();
@@ -313,18 +326,52 @@ export class Yuzhicai {
     if (!supported) {
       throw new UnsupportedCapabilityError(
         `Backend ${provider} does not support detached sandboxes with external access and persistent network authentication`,
-        "Use yzc run <project> -- <command> instead; choose a detached-capable backend only if needed.",
+        "Use yzc run <project> --no-pty -- <command> for foreground execution.",
       );
     }
-    const environment = await this.#initialize(options);
+    const environment = await this.#initialize(options, mode);
     try {
-      updateJob(this.options.db, environment.jobId, {
-        status: "succeeded", currentStep: "delivered", finishedAt: new Date().toISOString(),
-        result: JSON.stringify(environment.descriptor),
-      });
+      environment.backend.release?.(environment.sandbox);
       return environment.descriptor;
     } finally {
       environment.releaseRestore();
+    }
+  }
+
+  #ownedSandboxes() {
+    const spec = this.#backendSpec();
+    return listManagedSandboxes(this.options.db, { status: "delivered" }).flatMap(row => {
+      if (row.backendId !== spec.provider) return [];
+      let metadata;
+      try {
+        metadata = JSON.parse(row.metadata);
+      } catch {
+        return [];
+      }
+      const descriptor: SandboxDescriptor | undefined = metadata?.detached;
+      if (!descriptor || descriptor.sandboxId !== row.providerSandboxRef ||
+          metadata.region !== spec.region || metadata.teamId !== spec.teamId) return [];
+      return [{ id: row.id, descriptor }];
+    });
+  }
+
+  sandboxes(): SandboxDescriptor[] {
+    return this.#ownedSandboxes().map(entry => entry.descriptor);
+  }
+
+  async destroy(sandboxId: string): Promise<void> {
+    const db = this.options.db;
+    const lease = createLease("destroy", sandboxId, randomUUID());
+    if (!acquireLease(db, lease)) throw new YuzhicaiError("Sandbox destruction already in progress", 4);
+    const stop = keepLeaseAlive(db, lease);
+    try {
+      const entry = this.#ownedSandboxes().find(item => item.descriptor.sandboxId === sandboxId);
+      if (!entry) throw new YuzhicaiError("Unknown detached sandbox", 2, "Choose an ID from yzc sandboxes.");
+      await this.#backend().destroy({ id: sandboxId });
+      updateManagedSandbox(db, entry.id, { status: "destroyed" });
+    } finally {
+      stop();
+      releaseLease(db, lease);
     }
   }
 
@@ -334,20 +381,13 @@ export class Yuzhicai {
     });
   }
 
-  /**
-   * Restore a snapshot into a sandbox that is ready to hand over:
-   *
-   * 1. Restore with the snapshot-phase access and update Git to the latest branch, or the requested ref.
-   * 2. Run `mise install` and `mise run prepare` again with the same access.
-   * 3. Remove every credential and apply only what the runtime phase selects.
-   * 4. Deliver the sandbox.
-   */
-  async #initialize(options: LaunchOptions): Promise<PreparedEnvironment> {
-    if (serverRole(this.options.config) === "member") return this.#initializeMember(options);
-    if (options.branch !== undefined || options.newBranch !== undefined) {
+  /** Plain create keeps the warm commit. Runs and branch requests refresh the workspace. */
+  async #initialize(options: LaunchOptions, mode: LaunchMode = "run"): Promise<PreparedEnvironment> {
+    if (serverRole(this.options.config) === "member") return this.#initializeMember(options, mode);
+    if (mode !== "create" && (options.branch !== undefined || options.newBranch !== undefined)) {
       throw new YuzhicaiError("--branch and --new-branch require member mode", 2, "Use --ref for standalone runs.");
     }
-    return this.#initializeStandalone(options);
+    return this.#initializeStandalone(options, mode);
   }
 
   /**
@@ -355,7 +395,7 @@ export class Yuzhicai {
    * connects to it with the member's own team key and applies only the member's runtime phase.
    * No snapshot-phase credentials are needed and the local database stores no snapshots.
    */
-  async #initializeMember(options: LaunchOptions): Promise<PreparedEnvironment> {
+  async #initializeMember(options: LaunchOptions, mode: LaunchMode): Promise<PreparedEnvironment> {
     const project = this.#project(options.project);
     const spec = this.#backendSpec();
     const backend = this.#backend();
@@ -400,6 +440,7 @@ export class Yuzhicai {
       const logger = new JobLogger(this.options.jobsDir, jobId, secretValues);
       await logger.step("request sandbox");
       const delivery = await client.deliver(options.project, {
+        ...(mode === "create" && !options.branch && !options.newBranch ? { prepared: true } : {}),
         ...(options.branch !== undefined ? { branch: options.branch } : {}),
         ...(options.newBranch !== undefined ? { newBranch: options.newBranch } : {}),
       });
@@ -414,6 +455,7 @@ export class Yuzhicai {
       await this.#recordStep("connect", jobId, lease, logger);
       sandbox = await backend.connect(sandbox);
       const environment = await this.#finishRun({
+        mode,
         backend, sandbox, jobId, managedId, lease, releaseRestore, logger, secretValues, env: runtimeEnv,
         projectId: options.project, backendId: spec.provider, project: { ...project, workspace: delivery.workspace },
         snapshotRef: delivery.snapshotRef, runtimeNetwork,
@@ -427,7 +469,7 @@ export class Yuzhicai {
     }
   }
 
-  async #initializeStandalone(options: LaunchOptions): Promise<PreparedEnvironment> {
+  async #initializeStandalone(options: LaunchOptions, mode: LaunchMode): Promise<PreparedEnvironment> {
     const project = this.#project(options.project);
     const spec = this.#backendSpec();
     const backend = this.#backend();
@@ -435,7 +477,8 @@ export class Yuzhicai {
     // Both phases are validated before any provider call or secret resolution.
     const snapshotPolicy = phaseNetworkProfile(this.options.config, options.project, "snapshot");
     const runtimePolicy = phaseNetworkProfile(this.options.config, options.project, "runtime", options.network);
-    const snapshotNetwork = resolveNetworkProfile(snapshotPolicy, this.options.env);
+    const prepared = mode === "create" && !options.branch && !options.newBranch;
+    const snapshotNetwork = resolveNetworkProfile(prepared ? { ...snapshotPolicy, authorization: [] } : snapshotPolicy, this.options.env);
     const snapshotEnv = phaseEnvironment(this.options.config, options.project, "snapshot", snapshotNetwork);
     const runtimeNetwork = resolveNetworkProfile(runtimePolicy, this.options.env);
     const runtimeEnv = phaseEnvironment(this.options.config, options.project, "runtime", runtimeNetwork);
@@ -472,7 +515,7 @@ export class Yuzhicai {
       jobCreated = true;
       const logger = new JobLogger(this.options.jobsDir, jobId, secretValues);
       sandbox = await backend.restore({ ref: snapshot.snapshotRef }, {
-        network: snapshotNetwork, env: snapshotEnv, sessionLabel: `yzc-run-${jobId}`,
+        network: snapshotNetwork, env: prepared ? runtimeEnv : snapshotEnv, sessionLabel: `yzc-run-${jobId}`,
         ...(this.options.signal ? { signal: this.options.signal } : {}),
       });
       managedId = registerManagedSandbox(this.options.db, {
@@ -480,11 +523,16 @@ export class Yuzhicai {
         createdAt: new Date().toISOString(), expiresAt: null,
         metadata: JSON.stringify({ snapshotId: snapshot.id, snapshotRef: snapshot.snapshotRef }),
       }).id;
-      // 1–2. Git and mise run with the access the snapshot was prepared with.
-      for (const command of workspaceCommands(project, { clone: false, ...(options.ref ? { ref: options.ref } : {}) }, networkSecretValues(snapshotNetwork).length > 0)) {
-        await this.#executeRun(backend, sandbox, { ...command, env: snapshotEnv }, jobId, lease, logger);
+      if (!prepared) {
+        const source = mode === "create"
+          ? { delivery: true as const, branch: options.branch, newBranch: options.newBranch, base: options.branch ?? project.branch }
+          : { clone: false as const, ...(options.ref ? { ref: options.ref } : {}) };
+        for (const command of workspaceCommands(project, source, networkSecretValues(snapshotNetwork).length > 0)) {
+          await this.#executeRun(backend, sandbox, { ...command, env: snapshotEnv }, jobId, lease, logger);
+        }
       }
       const environment = await this.#finishRun({
+        mode,
         backend, sandbox, jobId, managedId, lease, releaseRestore, logger, secretValues, env: runtimeEnv,
         projectId: options.project, backendId: spec.provider, project,
         snapshotRef: snapshot.snapshotRef, runtimeNetwork,
@@ -499,13 +547,14 @@ export class Yuzhicai {
   }
 
   async #finishRun(input: Omit<PreparedEnvironment, "descriptor"> & {
+    mode: LaunchMode;
     projectId: string;
     backendId: BackendSpec["provider"];
     project: ProjectSpec;
     snapshotRef: string;
     runtimeNetwork: ReturnType<typeof resolveNetworkProfile>;
   }): Promise<PreparedEnvironment> {
-    const { projectId, backendId, project, snapshotRef, runtimeNetwork, ...environment } = input;
+    const { mode, projectId, backendId, project, snapshotRef, runtimeNetwork, ...environment } = input;
     const { backend, sandbox, jobId, managedId, lease, logger, env: runtimeEnv } = environment;
     await this.#recordStep("apply runtime authorizations", jobId, lease, logger);
     await backend.applyNetwork(sandbox, runtimeNetwork, this.options.signal);
@@ -513,6 +562,7 @@ export class Yuzhicai {
     const commitResult = await this.#executeRun(backend, sandbox, {
       argv: ["git", "rev-parse", "HEAD"], cwd: project.workspace!, env: runtimeEnv,
     }, jobId, lease, logger);
+    if (mode !== "run" && !commitResult.stdout.trim()) throw new ProviderError("Missing Git commit");
     const descriptor: SandboxDescriptor = {
       project: projectId, backend: backendId, driver: "e2b",
       sandboxId: sandbox.id, snapshotRef, workspace: project.workspace!,
@@ -520,7 +570,20 @@ export class Yuzhicai {
     };
     this.options.db.$client.transaction((id: string) => {
       if (!hasActiveLease(this.options.db, lease)) throw new Error("Restore lease lost before delivery");
-      updateManagedSandbox(this.options.db, id, { status: "delivered" });
+      const db = this.options.db;
+      if (mode === "run") {
+        updateManagedSandbox(db, id, { status: "delivered" });
+        return;
+      }
+      const { region, teamId } = this.#backendSpec();
+      const metadata = JSON.parse(getManagedSandbox(db, id)!.metadata);
+      updateManagedSandbox(db, id, {
+        status: "delivered", metadata: JSON.stringify({ ...metadata, region, teamId, detached: descriptor }),
+      });
+      updateJob(db, jobId, {
+        status: "succeeded", currentStep: "delivered", finishedAt: new Date().toISOString(),
+        result: JSON.stringify(descriptor),
+      });
     }).immediate(managedId);
     return { ...environment, descriptor };
   }

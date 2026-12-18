@@ -8,7 +8,7 @@ A mise-native development environment snapshot manager. yuzhicai prepares a Git 
 
 The standalone P1–P2 implementation is present: project/config management, clean/incremental prepare, SQLite jobs and leases, snapshot publication/retention/GC, resolve, run orchestration, JSON CLI and doctor. A configuration is three TOML files: `config.toml` for the backend and prepare behaviour, `authorizations.toml` for credential references and `runtime.toml` for projects.
 
-Aliyun E2B is the only backend. It supports prepare, snapshot restore, foreground commands and GC, and replaces a sandbox's credentials on delivery. Agent Sandbox endpoints support exact-host HTTPS header injection. The live Aliyun contract is opt-in and remains unverified. PTY and detached delivery are unavailable through this adapter; `yzc run --detach` fails closed rather than returning an unusable descriptor. See [capability validation](docs/capability-validation.md).
+Aliyun E2B is the only backend. It supports prepare, snapshot restore, foreground commands and GC, and replaces a sandbox's credentials on delivery. The adapter requests exact-host HTTPS header injection on Agent Sandbox endpoints. Live probes found unreliable injection. PTY and detached delivery are unavailable through this adapter. Both `yzc create` and `yzc run --detach` fail closed. See [capability validation](docs/capability-validation.md).
 
 Team mode is implemented ([ADR-0015](docs/adr/0015-team-mode-builder-server.md), [ADR-0016](docs/adr/0016-drop-snapshot-source-fingerprint.md), [ADR-0017](docs/adr/0017-always-trusted-projects.md)): `yzc serve` builds snapshots on a schedule and delivers prepared, credential-free sandboxes over HTTP; a member configuration's `yzc run` requests a sandbox from the builder, connects with the member's own team key and applies the member's runtime phase. The Aliyun adapter keeps `sandboxReconnection` disabled pending verified cross-key evidence and an explicit capability update. Running the contracts does not change the adapter. Snapshot reuse no longer compares a source fingerprint ([ADR-0016](docs/adr/0016-drop-snapshot-source-fingerprint.md)), and projects no longer carry a `trusted` flag ([ADR-0017](docs/adr/0017-always-trusted-projects.md)).
 
@@ -16,7 +16,7 @@ Team mode is implemented ([ADR-0015](docs/adr/0015-team-mode-builder-server.md),
 
 - An Aliyun E2B Team and a second-generation template with Snapshot enabled.
 - Docker or Podman on the host to build images with `yzc build`.
-- Node.js 24, pnpm, pre-commit and gitleaks, installed through mise.
+- Node.js 24 or newer (mise tracks LTS), pnpm, pre-commit and gitleaks, installed through mise.
 
 ## Install and build
 
@@ -103,9 +103,9 @@ The delivery API, behind the bearer token:
 |---|---|---|
 | GET | `/healthz` | Liveness probe, no authentication |
 | GET | `/projects/{name}` | Project info and head metadata (commit, branch, builtAt, expiry, preparedBy) |
-| POST | `/projects/{name}/sandboxes` | Deliver a prepared sandbox: `{branch?, newBranch?}` → `{sandboxId, workspace, branch, commit, snapshotRef}` |
+| POST | `/projects/{name}/sandboxes` | Deliver a prepared sandbox: `{branch?, newBranch?, prepared?}` → `{sandboxId, workspace, branch, commit, snapshotRef}` |
 
-Delivery restores the builder's head, fetches, checks out `branch` (or creates `newBranch` sandbox-locally from it — it is never pushed), runs `mise install` and the project's `prepare` task with build-grade access, clears every credential and returns the running sandbox. The builder queues builds and deliveries per project. Total concurrency follows the lower of the global and backend limits. Each request gets a separate sandbox. Before handover, a failure or disconnect triggers cleanup. Internal errors stay in the builder job records. Handover preserves host restrictions while removing credentials. The member takes ownership on success.
+With `prepared: true`, delivery keeps the prepared commit and skips fetch and mise tasks. This excludes both branch fields. By default delivery restores the builder's head, fetches, checks out `branch` (or creates `newBranch` sandbox-locally from it — it is never pushed), runs `mise install` and the project's `prepare` task with build-grade access, clears every credential and returns the running sandbox. The builder queues builds and deliveries per project. Total concurrency follows the lower of the global and backend limits. Each request gets a separate sandbox. Before handover, a failure or disconnect triggers cleanup. Internal errors stay in the builder job records. Handover preserves host restrictions while removing credentials. The member takes ownership on success.
 
 ### Build an image and templates
 
@@ -303,13 +303,26 @@ node dist/cli/main.js run app --no-pty -- sh -c 'exit 23'
 
 The CLI restores the snapshot, refreshes Git and mise with the snapshot phase's access, replaces the credentials with the runtime phase, then executes the command. stdout and stderr are forwarded, the host stays alive until completion, and the sandbox is destroyed before the CLI returns the command's exit code. The Aliyun adapter has no PTY: when all standard streams are terminals, `yzc run` reports that limitation, and `--no-pty` runs the command without a pseudo-terminal. Foreground run rejects `--json` so command output is not mixed with descriptor JSON.
 
-Detached delivery is a separate optional capability:
+Independent sandboxes ([ADR-0018](docs/adr/0018-prepared-sandbox-creation.md)) require verified detached support. **Aliyun currently rejects create and run --detach with exit code 3 before provisioning.**
+
+```bash
+yzc create app --json
+yzc create app --branch main --new-branch feature/demo --json
+yzc sandboxes --json
+yzc destroy <sandbox-id> --json
+```
+
+Plain create uses the prepared commit, skips fetch and mise preparation, then initializes runtime access and the shell. Standalone mode prepares a missing head once unless `--fail-if-missing` is given. Members require a ready builder head. Selecting a branch refreshes and prepares the requested remote branch. A new branch stays local to that sandbox and starts from the selected or default remote branch. Use `--network` to override runtime host rules.
+
+The list contains detached descriptors recorded in this state directory for the current provider, region and Team. It can include expired instances. Destroy accepts only those IDs, retains the record on failure and returns `{sandboxId, status: "destroyed"}` on success. It does not update a remote builder's database.
+
+The existing detached run keeps its usual Git and mise refresh:
 
 ```bash
 node dist/cli/main.js run app --detach --json
 ```
 
-The Aliyun adapter does not document a sandbox lifetime independent of its client, external reconnection or persistent authentication, so this command returns `UnsupportedCapabilityError`. yuzhicai does not add a daemon, supervisor or process proxy to simulate detached lifetime.
+The Aliyun adapter does not document a sandbox lifetime independent of its client, external reconnection or persistent authentication, so both independent delivery commands return `UnsupportedCapabilityError`. yuzhicai does not add a daemon, supervisor or process proxy to simulate detached lifetime.
 
 Member mode (`[server] url` configured) changes the first half of `yzc run`:
 

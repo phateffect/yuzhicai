@@ -18,3 +18,10 @@ export const projectInfoSchema = z.object({
 
 export type DeliveryResult = z.infer<typeof deliverySchema>;
 export type ProjectInfo = z.infer<typeof projectInfoSchema>;
+
+export interface DeliverySelection {
+  branch?: string;
+  newBranch?: string;
+  /** Keep the prepared commit and omit Git and mise refresh. Mutually exclusive with branch selection. */
+  prepared?: boolean;
+}
