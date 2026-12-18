@@ -22,8 +22,8 @@ export async function runDoctor(options: {
   const major = Number(process.versions.node.split(".")[0]);
   checks.push({
     name: "runtime.node",
-    status: major === 24 ? "pass" : "fail",
-    message: `Node.js ${process.versions.node}; Node.js 24 is required`,
+    status: major >= 24 ? "pass" : "fail",
+    message: `Node.js ${process.versions.node} (requires 24 or newer)`,
   });
 
   function checkSecret(name: string, reference: string, status: "pass" | "warn" | "fail" = "fail") {
