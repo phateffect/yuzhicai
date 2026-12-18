@@ -13,7 +13,7 @@ import { workspaceCommands } from "../prepare/commands.js";
 import { phaseEnvironment } from "../prepare/environment.js";
 import { reusableHead, snapshotMetadata } from "../snapshots/source.js";
 
-import type { DeliveryResult, ProjectInfo } from "./protocol.js";
+import type { DeliveryResult, DeliverySelection, ProjectInfo } from "./protocol.js";
 export type { DeliveryResult, ProjectInfo } from "./protocol.js";
 
 /** Conservative Git ref names: no leading dash, no ranges, no whitespace or control characters. */
@@ -47,15 +47,11 @@ export interface DeliveryOptions {
   now?: () => Date;
 }
 
-export interface DeliveryRequest {
+export interface DeliveryRequest extends DeliverySelection {
   project: string;
-  /** Check out this branch at its remote state before prepare. */
-  branch?: string;
-  /** Create this sandbox-local branch from `branch` (or the project branch); it is never pushed. */
-  newBranch?: string;
 }
 
-function refArgument(value: string, field: string): string {
+export function refArgument(value: string, field: string): string {
   if (!refPattern.test(value) || value.includes("..")) {
     throw new InvalidRequestError(`Invalid ${field}: ${JSON.stringify(value)}`);
   }
@@ -106,7 +102,8 @@ export async function deliverSandbox(options: DeliveryOptions & DeliveryRequest)
   const base = branch ?? project.branch;
 
   const profile = phaseNetworkProfile(config, options.project, "snapshot");
-  const snapshotNetwork = resolveNetworkProfile(profile, options.env);
+  if (options.prepared && (branch || newBranch)) throw new InvalidRequestError("Prepared delivery cannot change branches");
+  const snapshotNetwork = resolveNetworkProfile(options.prepared ? { ...profile, authorization: [] } : profile, options.env);
   const snapshotEnv = phaseEnvironment(config, options.project, "snapshot", snapshotNetwork);
   const secrets = networkSecretValues(snapshotNetwork);
 
@@ -158,8 +155,10 @@ export async function deliverSandbox(options: DeliveryOptions & DeliveryRequest)
 
     const workspace = project.workspace!;
     const source = { delivery: true as const, branch, newBranch, base };
-    for (const command of workspaceCommands(project, source, secrets.length > 0)) {
-      await execute({ ...command, env: snapshotEnv });
+    if (!options.prepared) {
+      for (const command of workspaceCommands(project, source, secrets.length > 0)) {
+        await execute({ ...command, env: snapshotEnv });
+      }
     }
     const commit = (await execute({
       argv: ["git", "rev-parse", "HEAD"], cwd: workspace, env: snapshotEnv,

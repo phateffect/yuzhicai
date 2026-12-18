@@ -71,7 +71,7 @@ yuzhicai 不负责：
 | Component | Technology |
 |---|---|
 | Language | TypeScript |
-| Runtime | Node.js 24 LTS |
+| Runtime | Node.js 24 及以上，mise 跟随 LTS |
 | Package Manager | pnpm |
 | Toolchain | mise |
 | CLI | Commander.js |
@@ -905,7 +905,11 @@ yzc run kt-mixer --branch main --new-branch feature/x -- bash   # 成员模式
 
 CLI 必须转发 stdout / stderr，支持非交互式命令并正确传播退出码。Backend 支持 PTY 时使用 Provider 原生 PTY 支持交互式命令；不支持时明确报告限制。yuzhicai 不自行实现 PTY 或远程终端协议，也不返回已经失效的 Sandbox Descriptor。
 
-### 13.3 Detached Run
+### 13.3 Create 与 Detached Run
+
+`yzc create <project> [--branch <name>] [--new-branch <name>] [--network <profile>] [--fail-if-missing] [--json]` 与 Detached Run 共用能力门控及 Sandbox Descriptor。默认保留预热提交，恢复时保留主机规则且不注入 snapshot 凭证，跳过 Git 刷新和 mise 预热，交付前应用 runtime 阶段并初始化 Shell。单机缺少快照时默认预热一次，指定 --fail-if-missing 时直接失败。成员模式要求构建者已有可用快照。指定分支时刷新并预热，新分支基于指定或默认远端分支，仅在 Sandbox 内创建。
+
+`yzc sandboxes [--json]` 列出当前状态目录、后端、地域和 Team 下由 create 或 run --detach 交付且未记录销毁的实例，不查询云端存活状态。`yzc destroy <sandbox-id> [--json]` 只处理这些实例，通过 SQLite 租约互斥，成功后更新本地状态，失败可重试。见 [ADR-0018](docs/adr/0018-prepared-sandbox-creation.md)。
 
 Detached Run 是可选 Backend Capability：
 
@@ -949,6 +953,10 @@ interface Yuzhicai {
   run(
     options: RunOptions,
   ): Promise<RunResult>;
+
+  create(options: Omit<LaunchOptions, "ref">): Promise<SandboxDescriptor>;
+  sandboxes(): SandboxDescriptor[];
+  destroy(sandboxId: string): Promise<void>;
 
   detach(
     options: LaunchOptions,
@@ -1098,11 +1106,13 @@ yzc serve   # 要求 config.toml 声明 [server] listen
 |---|---|---|
 | GET | /healthz | 存活探测，无需认证 |
 | GET | /projects/{name} | 项目信息与 head 元数据（commit、分支、构建时间、过期时间、preparedBy） |
-| POST | /projects/{name}/sandboxes | 交付 Sandbox：`{branch?, newBranch?}` → `{sandboxId, workspace, branch, commit, snapshotRef}` |
+| POST | /projects/{name}/sandboxes | 交付 Sandbox：`{branch?, newBranch?, prepared?}` → `{sandboxId, workspace, branch, commit, snapshotRef}` |
 
 交付语义：restore 最新 head → fetch → checkout 指定分支或从其创建沙箱内新分支（不 push）→ `mise install` + `mise run prepare`（构建者 snapshot 阶段访问）→ 清除全部凭证 → 返回。同一项目的构建与交付排队执行，总并发取全局和 Backend 限制中的较小值。每个请求独占一个 Sandbox。交付前失败或断连时尝试销毁沙箱，内部错误详情保留在构建者任务记录中。清除凭证时保留主机访问限制，成功后由成员接管 Sandbox。
 
 凭证边界：真实凭证只存在于构建者配置（snapshot 阶段）与后端 egress 代理；成员配置只持有 runtime 阶段授权，凭据不经过构建者。响应只携带沙箱与快照引用。构建者只 fetch，不 push；成员推送自己的代码属于用户自己的选择（把自己的 Git 凭证挂进 runtime 阶段）。
+
+`prepared: true` 与分支参数互斥，构建者跳过代码刷新和 mise 预热，仍在交付前清空凭证。
 
 成员能力门控：成员连接外来沙箱依赖 `sandboxReconnection` 能力验证（Phase 0 契约：跨 key 连接、成员侧 applyNetwork、定时构建周期）。验证未通过前成员 `run` 失败关闭。
 

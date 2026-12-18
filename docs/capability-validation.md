@@ -91,6 +91,12 @@ Unit and integration suites verify that a restored sandbox refreshes Git and mis
 
 Local regression tests cover split-chunk output redaction, cancellation during a template API failure, failed sandbox cleanup, and snapshot scope checks using synthetic values and SDK doubles.
 
+## Independent sandbox creation (ADR-0018)
+
+Local doubles exercise creation at the prepared commit without build credentials, missing-head preparation, branch checkout, member requests, scoped listing, concurrent destroy and retry. Aliyun still rejects both independent delivery commands before provisioning.
+
+The opt-in team-mode suite now includes a separate restoring Node process. It records the sandbox ID, applies a synthetic runtime header and exits. The parent reconnects, checks the header at an HTTPS echo service and verifies removal. Both injection probes use `https://httpbin.org/headers` with a fresh control header to detect cached responses. Client-side curl traces cannot establish downstream injection. The new checks have no live result yet. Same-key runs cannot establish cross-key control.
+
 ## Team mode prerequisites (ADR-0015)
 
 `tests/contract/team-mode.test.ts` (gated by `YZC_RUN_ALIYUN_CONTRACT=1`) verifies the three facts member mode rests on, with `YZC_E2B_MEMBER_API_KEY` as a second key of the same Team; without it the member steps reuse `E2B_API_KEY`, which exercises the mechanics but is not cross-key evidence:

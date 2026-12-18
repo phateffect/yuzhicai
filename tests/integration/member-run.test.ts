@@ -67,6 +67,17 @@ const memberCore = (overrides: Partial<Backend> = {}) =>
   });
 
 describe("member mode", () => {
+  it("requests a prepared head for create and retains it until explicit destruction", async () => {
+    const client = memberCore();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const result = await client.create({ project: "app" });
+    expect(JSON.parse(String(fetchSpy.mock.calls[0]![1]?.body))).toEqual({ prepared: true });
+    expect(client.sandboxes()).toEqual([result]);
+    expect(backend.destroyed).toEqual([]);
+    await client.destroy(result.sandboxId);
+    expect(backend.destroyed).toEqual(["vm-delivered"]);
+  });
+
   it("delivers from the builder, connects, applies the runtime phase and destroys on exit", async () => {
     const result = await memberCore().run({ project: "app", command: ["true"] });
     expect(result).toMatchObject({ exitCode: 0, descriptor: {
