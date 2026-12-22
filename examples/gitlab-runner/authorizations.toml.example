@@ -1,0 +1,10 @@
+# Optional. Only needed when prewarming a private Git repository.
+# Copy to yuzhicai-config/authorizations.toml and select it in the project's
+# snapshot phase; never select it in the runtime phase for this runner.
+[authorizations.gitlab]
+host = "gitlab.example.com"
+type = "gitlab"
+args = { token = "env:GITLAB_PAT" }
+
+[authorizations.gitlab.env]
+GIT_TERMINAL_PROMPT = "0"

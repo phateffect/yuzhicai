@@ -1,0 +1,28 @@
+name: yzc-runner
+
+services:
+  runner:
+    build:
+      context: ../..
+      dockerfile: examples/gitlab-runner/Dockerfile
+      args:
+        GITLAB_RUNNER_VERSION: ${YZC_GITLAB_RUNNER_VERSION:-18.9.0}
+        GITLAB_RUNNER_ARCH: ${YZC_GITLAB_RUNNER_ARCH:-amd64}
+        GITLAB_RUNNER_SHA256: ${YZC_GITLAB_RUNNER_SHA256:-}
+    image: yuzhicai-gitlab-runner:${YZC_IMAGE_TAG:-dev}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - .env
+    environment:
+      HOME: /var/lib/yzc
+      XDG_CONFIG_HOME: /config
+      XDG_DATA_HOME: /data
+    volumes:
+      - ./yuzhicai-config:/config/yuzhicai:ro
+      - ./gitlab-runner:/etc/gitlab-runner:ro
+      - yzc-state:/data
+
+volumes:
+  yzc-state:

@@ -2,23 +2,142 @@
 
 当前为未完成云端验收的 Custom Executor。只支持同一 Linux Manager、一个 GitLab HTTPS origin、当前 Aliyun Team 和一个固定的 `ci-jvm` profile。使用独立受保护 Runner，限制到授权项目，关闭 untagged 和外部 fork，注册 tag `yzc-snapshot`。保持原 K8s Runner 不变，回退时切回原 tag 和 CI 配置。先在隔离的测试项目验证。
 
-## 部署
+## 前提
+
+- 一个专用的受信任 GitLab 测试项目和受保护分支；一个 Aliyun Team、一个地域和一套专用 SQLite 状态。
+- 一个已预热的 CI 模板（不是普通开发模板），需使用 `user` 和 `/home/user`，预建并授权其写入 `/builds`、`/cache/gitlab`，安装 CA、Bash、Git、curl、mise、匹配架构和版本的 gitlab-runner 二进制（无需服务）、按需安装 LFS。提供独立的 guest dockerd，恢复后须可直接运行 `docker info`，禁止挂载 Manager socket。模板和 Aliyun 配额要支持配置的最大寿命。
+- 服务环境中的 `E2B_API_KEY`、`E2B_DOMAIN`、`E2B_API_URL`，且 `E2B_API_URL` 必须等于 `https://api.$E2B_DOMAIN`。不要把服务环境写入 Runner 的 builds environment 或 GitLab CI 变量。
+- 镜像内 gitlab-runner 版本、`runner.toml` 的 `runnerVersion`、CI 模板内的 guest 版本三者必须一致。示例以 `18.9.0` 为协议参考，部署时选择已更新且通过验收的固定版本。
+
+## 容器部署（Docker Compose，推荐）
+
+[compose.yaml](compose.yaml) 把独立的 GitLab Runner 和 `yzc-runner` 驱动装进同一个容器，以宿主机的 Docker 运行。它不挂载 Docker socket，也不需要 DinD：GitLab Runner 通过 Custom Executor 调用的 `yzc-runner`，实际执行发生在远端 Aliyun 沙箱。宿主机原有的普通 Runner 和 systemd 服务不受影响。
+
+容器内固定路径：
+
+| 宿主机挂载 | 容器内 | 用途 |
+| --- | --- | --- |
+| `./yuzhicai-config` | `/config/yuzhicai`（只读） | `config.toml`、`authorizations.toml`、`runtime.toml`、`runner.toml` |
+| `./gitlab-runner` | `/etc/gitlab-runner`（只读） | GitLab Runner 的 `config.toml`，含 runner token |
+| `yzc-state` 命名卷 | `/data` | SQLite 数据库、WAL、execution 记录与 GitLab Runner 工作目录 |
+
+容器内进程以 UID/GID `10001` 的 `yzc` 用户运行；镜像入口设置 `umask 077`。
+
+### 1. 准备配置
+
+在仓库检出的 `examples/gitlab-runner` 目录执行（下文路径均以此为当前目录）：
+
+```bash
+install -d -m 700 gitlab-runner yuzhicai-config
+cp .env.example .env
+cp config.toml.example gitlab-runner/config.toml
+cp runner.toml.example yuzhicai-config/runner.toml
+cp runtime.toml.example yuzhicai-config/runtime.toml
+cp yuzhicai-config.toml.example yuzhicai-config/config.toml
+```
+
+如需预热私有 Git 仓库，再准备 `authorizations.toml`，只在项目的 snapshot 阶段选用该授权，不要在 runtime 阶段选择：
+
+```bash
+cp authorizations.toml.example yuzhicai-config/authorizations.toml
+```
+
+然后在项目的 runtime.toml 中加上：
+
+```toml
+[projects.message-service-ci.snapshot]
+authorizations = ["gitlab"]
+```
+
+填写占位符：
+
+- `gitlab-runner/config.toml`：在 GitLab 测试项目中新建 Project Runner（tag `yzc-snapshot`，关闭 untagged jobs），把 runner token 写入 `token`。不要复用原 K8s Runner 的 token。
+- `yuzhicai-config/config.toml`：填写 `region`、`teamId`、已有 CI 模板的 `template`，以及 `apiKey = "env:E2B_API_KEY"`。使用已有模板时不要写 `[backend.template]` 或 `[backend.image]`。`timeoutMs` 必须不小于 CI Job `timeout` + 120 秒清理余量，且不超过 24 小时。
+- `yuzhicai-config/runner.toml`：填写 `instance`、`namespace`（一旦使用不要更换）、数字项目 ID 到项目名的映射，并让 `runnerVersion` 与镜像内 gitlab-runner 和 guest 模板一致。
+- `yuzhicai-config/runtime.toml`：填写项目名、仓库 HTTPS URL、分支和 `workspace = "/builds/workspace"`。仓库 URL 不能带凭据，且必须与 GitLab 项目一致。
+- `.env`：填写 `E2B_API_KEY`、`E2B_DOMAIN`、`E2B_API_URL`。`GITLAB_PAT` 只在预热私有仓库时需要，优先在一次性命令里用 `-e` 传入；也可以放在这里（仅专用服务使用）。镜像会从仓库构建，构建参数 `YZC_GITLAB_RUNNER_VERSION`、`YZC_GITLAB_RUNNER_ARCH`（`amd64`/`arm64`）、`YZC_GITLAB_RUNNER_SHA256`、`YZC_IMAGE_TAG` 可通过 `.env` 或 shell 环境覆盖。
+
+设置权限，使容器用户 UID/GID `10001` 可以读取挂载内容：
+
+```bash
+chmod 600 .env gitlab-runner/config.toml
+sudo chown -R 10001:10001 gitlab-runner yuzhicai-config
+sudo chmod 700 gitlab-runner yuzhicai-config
+```
+
+### 2. 构建镜像
+
+```bash
+docker compose build
+```
+
+镜像包含 Node 24 运行时、`dist/`、`migrations/`、生产依赖、固定的 `gitlab-runner` 二进制，以及 `yzc`/`yzc-runner` 入口。源码、密钥和配置都不打进镜像。默认架构为 `amd64`；ARM 主机请设置 `YZC_GITLAB_RUNNER_ARCH=arm64`。
+
+### 3. 预热快照并检查
+
+以下是同一镜像的一次性命令，共享 `yzc-state` 卷，不需要先启动常驻 Runner：
+
+```bash
+docker compose run --rm runner yzc doctor
+docker compose run --rm runner yzc prepare message-service-ci
+docker compose run --rm runner yzc-runner doctor
+docker compose run --rm runner yzc-runner gc --dry-run
+```
+
+`yzc prepare` 使用 snapshot 阶段访问拉取代码、安装工具并发布 V1 head；私有仓库可通过 `docker compose run --rm -e GITLAB_PAT=... runner yzc prepare message-service-ci` 临时传入凭据。`yzc-runner doctor` 检查 Manager 版本、配置、端点及本地 head；它不创建资源，也不能验证远端实际可用性。首次 `prepare` 前的 `yzc-runner doctor` 因没有 head 返回 `ready: false` 是正常的。
+
+预热成功后启动常驻 Runner：
+
+```bash
+docker compose up -d
+docker compose ps
+docker compose logs -f runner
+```
+
+GitLab 中应看到新的 Runner 在线。先用测试流水线验证，确认 `get_sources` 执行、旧/新 commit、tag 和 MR 合并 SHA、并发隔离、`after_script`、跨 Job 下载、JUnit 与退出 42 的允许失败状态。
+
+### 4. 宿主机定时任务（cron）
+
+定时任务在宿主机执行，通过一次性容器共享状态卷。示例 `/etc/cron.d/yzc-runner`（路径按实际检出目录调整）：
+
+```cron
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+* * * * * root cd /opt/yuzhicai/examples/gitlab-runner && flock -n /run/lock/yzc-runner-gc.lock docker compose run --rm -T runner yzc-runner gc >>/var/log/yzc-runner-gc.log 2>&1
+0 3 * * * root cd /opt/yuzhicai/examples/gitlab-runner && flock -n /run/lock/yzc-runner-prewarm.lock docker compose run --rm -T runner yzc prepare message-service-ci >>/var/log/yzc-runner-prewarm.log 2>&1
+```
+
+- GC 每分钟执行，先手工运行过 `yzc-runner gc --dry-run` 查看 execution key。
+- 预热频率必须早于快照过期时间（默认 7 天），例如每天一次；只从受保护分支和可信预热流程刷新。
+- 监控 `docker compose logs` stderr 的 `system_failure` 及 `cleanup_pending`。容器重启后依赖持久化卷中的 SQLite 记录继续清理，进程崩溃时恢复租约默认 30 分钟到期。
+- 如果使用私有仓库预热，需要让 cron 的这次 `docker compose run` 能拿到 `GITLAB_PAT`（例如放进 `.env`，或用仅 root 可读的环境脚本注入 `-e`），不要写进 cron 命令行。
+
+### 5. 维护
+
+- **升级**：先备份状态，再执行 `git pull && docker compose build && docker compose stop runner && docker compose up -d`。SQLite 迁移会在启动时自动运行。不要同时运行多个共享该状态卷的 Runner 实例。
+- **备份**：停止 Runner 后备份整个卷，包括 WAL：
+
+  ```bash
+  docker compose stop runner
+  docker run --rm --user 0:0 \
+    -v yzc-runner_yzc-state:/data \
+    -v "$PWD":/backup \
+    alpine tar czf /backup/yzc-state.tgz -C /data .
+  docker compose start runner
+  ```
+
+- **状态与回退**：`docker compose down` 不会删除命名卷；`down -v` 会删除状态卷，不要在有未清理 execution 时使用。回退时停止并禁用这个 Compose 服务，把测试项目的 CI 配置/tag 切回原 K8s Runner，先 `docker compose run --rm runner yzc-runner gc` 清理记录，再移除服务。不要按猜测的 provider ID 删除未知实例，也不要改动宿主机原普通 Runner。
+- 全程保持 `namespace`、映射和 Team 稳定；变更前先排空任务并清理旧范围。持久化整个状态目录含 WAL，不要与开发环境或其他 Manager 共享数据库。
+- 用 VPC 及安全组阻断 metadata、Manager、其他 Job 和管理接口，实测出站与隔离后再启用。脚本本身含 GitLab 下发的短期凭证，按 GitLab 的保护和掩码策略处理。容器建议以非 root 运行；不要挂载 Docker socket 或宿主可写目录（除上表挂载和状态卷）；上线前可再评估只读 rootfs。
+
+## 宿主机直接部署（不使用容器）
+
+也支持不容器化、由 systemd 等直接运行：
 
 1. 用同一专用服务用户运行 Manager、驱动、定时 GC 和可信的快照预热任务。配置目录及状态目录权限 0700，umask 077。默认使用 `~/.config/yuzhicai` 及 `~/.local/share/yuzhicai`，可用 XDG_CONFIG_HOME、XDG_DATA_HOME 指定父目录。持久化整个状态目录含 WAL。禁止多 Manager 共享，禁止在这个库内切换 Team 或地域。使用专用数据库，避免开发环境快照进入 CI。
 2. 在仓库执行 `mise install`、`mise exec -- pnpm install --frozen-lockfile`、`mise exec -- pnpm build`。保留 dist、migrations 和运行依赖，确保服务 PATH 中有 Node 24+。在仓库根目录运行 `chmod +x dist/runner/main.js` 和 `ln -s "$PWD/dist/runner/main.js" /usr/local/bin/yzc-runner`。安装官方 gitlab-runner，示例以 18.9.0 为协议参考，部署时选择已更新且通过验收的固定版本，同步更新 guest 和 runner.toml。
 3. [config.toml.example](config.toml.example) 属于 GitLab Runner，注册时安全写入 token。不要将 token 放入 Job 变量或 guest。将 [runner.toml.example](runner.toml.example) 和 [runtime.toml.example](runtime.toml.example) 去掉后缀放入 yuzhicai 配置目录。替换实例、项目 ID、仓库和项目名。每个映射必须对应独立可信项目。驱动按 JOB_RESPONSE_FILE 的 id、job_info.project_id、git_info.sha、git_info.repo_url 和 runner_info.timeout 校验，忽略可伪造的 CI 项目变量。仅接受空 image、services，不提供冷启动回退。
-4. 同目录按[主文档](../../README.md)配置 yuzhicai 的 config.toml、authorizations.toml。例如使用现成 CI 模板，在 config.toml 中设置
-
-   ```toml
-   [backend]
-   provider = "aliyun"
-   region = "cn-beijing"
-   teamId = "replace-team"
-   template = "replace-ci-template-id"
-   timeoutMs = 1800000
-   ```
-
-   在服务环境中设置 E2B_API_KEY、E2B_DOMAIN、E2B_API_URL。确认模板和配额支持配置的最大寿命。运行超时加 120 秒清理余量不能超过 timeoutMs 和 24 小时，重连时只请求剩余时间。不要把服务环境写入 Runner 的 builds environment。复用项目 host 规则，省略所有预热及运行期授权。用 VPC 及安全组阻断 metadata、Manager、其他 Job 和管理接口，实测出站与隔离后再启用。脚本本身含 GitLab 下发的短期凭证，按 GitLab 的保护和掩码策略处理。
+4. 同目录按[主文档](../../README.md)配置 yuzhicai 的 config.toml、authorizations.toml（可直接从 [yuzhicai-config.toml.example](yuzhicai-config.toml.example) 和 [authorizations.toml.example](authorizations.toml.example) 开始），设置 `[backend]` 的 region、teamId、`template`、`timeoutMs`。在服务环境中设置 E2B_API_KEY、E2B_DOMAIN、E2B_API_URL。确认模板和配额支持配置的最大寿命。运行超时加 120 秒清理余量不能超过 timeoutMs 和 24 小时，重连时只请求剩余时间。不要把服务环境写入 Runner 的 builds environment。复用项目 host 规则，省略所有预热及运行期授权。用 VPC 及安全组阻断 metadata、Manager、其他 Job 和管理接口，实测出站与隔离后再启用。脚本本身含 GitLab 下发的短期凭证，按 GitLab 的保护和掩码策略处理。
 5. 预热后运行 `yzc-runner doctor` 检查 Manager 版本、配置、端点及本地 head。它不创建资源，无法验证远端实际可用性。每分钟由同一用户和环境运行 `yzc-runner gc`，先用 `yzc-runner gc --dry-run` 查看 execution key。监控 stderr 的 system_failure 及 cleanup_pending。全程保持 namespace、映射和 Team 稳定，变更前先排空任务并清理旧范围。
 
 ## 可信 CI Snapshot

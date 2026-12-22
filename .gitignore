@@ -9,3 +9,6 @@ coverage/
 .tools/
 .DS_Store
 .env
+# Local deployment state for examples/gitlab-runner (may contain tokens).
+examples/gitlab-runner/gitlab-runner/
+examples/gitlab-runner/yuzhicai-config/
