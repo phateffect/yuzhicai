@@ -12,7 +12,8 @@ services:
     image: yuzhicai-gitlab-runner:${YZC_IMAGE_TAG:-dev}
     init: true
     restart: unless-stopped
-    stop_grace_period: 30s
+    stop_signal: SIGQUIT
+    stop_grace_period: 24h
     env_file:
       - .env
     environment:
@@ -22,6 +23,7 @@ services:
     volumes:
       - ./yuzhicai-config:/config/yuzhicai:ro
       - ./gitlab-runner:/etc/gitlab-runner:ro
+      - ./gitlab-runner/.runner_system_id:/etc/gitlab-runner/.runner_system_id:rw
       - yzc-state:/data
 
 volumes:

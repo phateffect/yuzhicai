@@ -1,5 +1,5 @@
 .git
-.env
+**/.env
 node_modules
 dist
 coverage
@@ -12,3 +12,5 @@ examples/aliyun
 *.db
 *.db-shm
 *.db-wal
+examples/gitlab-runner/yzc-state.tgz
+examples/gitlab-runner/yzc-state.tgz.tmp
