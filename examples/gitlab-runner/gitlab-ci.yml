@@ -1,0 +1,56 @@
+.yzc:
+  tags: [yzc-snapshot]
+  image: ""
+  services: []
+  timeout: 25m
+  variables:
+    YZC_PROFILE: ci-jvm
+    GIT_STRATEGY: fetch
+    GIT_CLONE_PATH: $CI_BUILDS_DIR/workspace
+    GRADLE_USER_HOME: /home/user/.gradle
+  before_script:
+    - test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
+
+yzc-smoke:
+  extends: .yzc
+  parallel: 2
+  script:
+    - test ! -e /tmp/yzc-owner
+    - echo "$CI_JOB_ID" > /tmp/yzc-owner
+    - sleep 5
+    - test "$(cat /tmp/yzc-owner)" = "$CI_JOB_ID"
+    - mkdir -p "reports/$CI_NODE_INDEX"
+    - echo '<testsuite name="smoke" tests="1"><testcase classname="driver" name="isolated"/></testsuite>' > "reports/$CI_NODE_INDEX/junit.xml"
+  after_script:
+    - cp /tmp/yzc-owner "reports/$CI_NODE_INDEX/owner"
+  artifacts:
+    when: always
+    paths: [reports/]
+    reports:
+      junit: "reports/*/junit.xml"
+
+yzc-download:
+  extends: .yzc
+  needs: [yzc-smoke]
+  script:
+    - test -s reports/1/owner
+    - test -s reports/2/owner
+    - test "$(cat reports/1/owner)" != "$(cat reports/2/owner)"
+
+yzc-exit:
+  extends: .yzc
+  script: ["exit 42"]
+  allow_failure:
+    exit_codes: [42]
+
+yzc-quarkus:
+  extends: .yzc
+  script:
+    - docker info
+    - mise exec -- ./gradlew check quarkusIntTest
+  artifacts:
+    when: always
+    reports:
+      junit:
+        - build/test-results/test/*.xml
+        - build/test-results/quarkusIntTest/*.xml

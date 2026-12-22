@@ -71,7 +71,7 @@ yuzhicai 不负责：
 | Component | Technology |
 |---|---|
 | Language | TypeScript |
-| Runtime | Node.js 24 LTS |
+| Runtime | Node.js 24 及以上，mise 跟随 LTS |
 | Package Manager | pnpm |
 | Toolchain | mise |
 | CLI | Commander.js |
@@ -372,7 +372,7 @@ mise run prepare
 
 ### 9.2 mise run prepare
 
-负责准备项目开发环境。
+负责准备项目开发环境。项目任务须可重复执行、无需交互。每次全量或增量快照构建（含构建者定时任务）只安装一次工具，在同一沙箱、同一工作目录、同一 snapshot 阶段环境下连续执行两次 `mise run prepare`，中间不清理工作区。任一次失败立即停止，不发布新快照，保留原 head。运行和分支交付时的 Git 刷新仍只执行一次任务，普通 create 跳过刷新。详见 [ADR-0020](docs/adr/0020-two-pass-snapshot-prepare.md)。
 
 例如：
 
@@ -727,7 +727,9 @@ Checkout Default Branch
         │
 mise install
         │
-mise run prepare
+mise run prepare (1/2)
+        │
+mise run prepare (2/2)
         │
 Quiesce Environment
         │
@@ -757,7 +759,9 @@ Reset to Remote Default Branch
         │
 mise install
         │
-mise run prepare
+mise run prepare (1/2)
+        │
+mise run prepare (2/2)
         │
 Quiesce Environment
         │
@@ -905,7 +909,11 @@ yzc run kt-mixer --branch main --new-branch feature/x -- bash   # 成员模式
 
 CLI 必须转发 stdout / stderr，支持非交互式命令并正确传播退出码。Backend 支持 PTY 时使用 Provider 原生 PTY 支持交互式命令；不支持时明确报告限制。yuzhicai 不自行实现 PTY 或远程终端协议，也不返回已经失效的 Sandbox Descriptor。
 
-### 13.3 Detached Run
+### 13.3 Create 与 Detached Run
+
+`yzc create <project> [--branch <name>] [--new-branch <name>] [--network <profile>] [--fail-if-missing] [--json]` 与 Detached Run 共用能力门控及 Sandbox Descriptor。默认保留预热提交，恢复时保留主机规则且不注入 snapshot 凭证，跳过 Git 刷新和 mise 预热，交付前应用 runtime 阶段并初始化 Shell。单机缺少快照时默认预热一次，指定 --fail-if-missing 时直接失败。成员模式要求构建者已有可用快照。指定分支时刷新并预热，新分支基于指定或默认远端分支，仅在 Sandbox 内创建。
+
+`yzc sandboxes [--json]` 列出当前状态目录、后端、地域和 Team 下由 create 或 run --detach 交付且未记录销毁的实例，不查询云端存活状态。`yzc destroy <sandbox-id> [--json]` 只处理这些实例，通过 SQLite 租约互斥，成功后更新本地状态，失败可重试。见 [ADR-0018](docs/adr/0018-prepared-sandbox-creation.md)。
 
 Detached Run 是可选 Backend Capability：
 
@@ -949,6 +957,10 @@ interface Yuzhicai {
   run(
     options: RunOptions,
   ): Promise<RunResult>;
+
+  create(options: Omit<LaunchOptions, "ref">): Promise<SandboxDescriptor>;
+  sandboxes(): SandboxDescriptor[];
+  destroy(sandboxId: string): Promise<void>;
 
   detach(
     options: LaunchOptions,
@@ -1011,6 +1023,8 @@ yzc build --template
 ```
 
 `yzc build` 按 `[backend]` 生成可用的 Template。存在 `[backend.image]` 时，先用 Provider 内置的 Dockerfile（`images/<provider>/Dockerfile`，暂不支持指定）和 Docker 或 Podman 构建镜像，安装默认 mise 工具与 `extraMiseTools`，打上 `tag`，并在 `push = true`（默认）时推送到 `tag` 指向的仓库。随后为 `[backend.template]` 的每个 spec 构建一个新的 Template 版本并等待 ready；每个 spec 都使用 `image.tag`，因此跳过安装步骤。`--image` 只构建镜像，`--template` 只构建 Template，`--no-push` 不推送。推送和 Template 拉取私有仓库时使用 `[backend.imageRegistry.auth]`：密码在控制面解析后经标准输入传给引擎，只写入构建后即删除的临时凭据文件。
+
+阿里云官方基础镜像的 Template 安装步骤和内置 Dockerfile 均安装 `gcc`、`libc6-dev`、`zlib1g-dev` 和 `binutils`。项目通过 mise 选择 JDK。外部自定义镜像自行提供工具链。
 
 未配置 `engine` 时依次通过 `docker info`、`podman info` 探测首个可用引擎。单个 `proxy` 同时用于 HTTP 和 HTTPS，不接受嵌入凭证。平台固定为 `linux/amd64`，无需声明。`buildTimeoutMs` 控制等待构建租约和 Provider ready 的最长时间，默认 `1200000` 毫秒。Template 管理使用 `aliyunAccessKeyId` 与 `aliyunAccessKeySecret` 引用的 RAM 凭证，缺少时在调用 OpenAPI 前拒绝。
 
@@ -1098,11 +1112,13 @@ yzc serve   # 要求 config.toml 声明 [server] listen
 |---|---|---|
 | GET | /healthz | 存活探测，无需认证 |
 | GET | /projects/{name} | 项目信息与 head 元数据（commit、分支、构建时间、过期时间、preparedBy） |
-| POST | /projects/{name}/sandboxes | 交付 Sandbox：`{branch?, newBranch?}` → `{sandboxId, workspace, branch, commit, snapshotRef}` |
+| POST | /projects/{name}/sandboxes | 交付 Sandbox：`{branch?, newBranch?, prepared?}` → `{sandboxId, workspace, branch, commit, snapshotRef}` |
 
 交付语义：restore 最新 head → fetch → checkout 指定分支或从其创建沙箱内新分支（不 push）→ `mise install` + `mise run prepare`（构建者 snapshot 阶段访问）→ 清除全部凭证 → 返回。同一项目的构建与交付排队执行，总并发取全局和 Backend 限制中的较小值。每个请求独占一个 Sandbox。交付前失败或断连时尝试销毁沙箱，内部错误详情保留在构建者任务记录中。清除凭证时保留主机访问限制，成功后由成员接管 Sandbox。
 
 凭证边界：真实凭证只存在于构建者配置（snapshot 阶段）与后端 egress 代理；成员配置只持有 runtime 阶段授权，凭据不经过构建者。响应只携带沙箱与快照引用。构建者只 fetch，不 push；成员推送自己的代码属于用户自己的选择（把自己的 Git 凭证挂进 runtime 阶段）。
+
+`prepared: true` 与分支参数互斥，构建者跳过代码刷新和 mise 预热，仍在交付前清空凭证。
 
 成员能力门控：成员连接外来沙箱依赖 `sandboxReconnection` 能力验证（Phase 0 契约：跨 key 连接、成员侧 applyNetwork、定时构建周期）。验证未通过前成员 `run` 失败关闭。
 
@@ -1597,3 +1613,12 @@ No cooking. Just coding.
 
 网络不好的话用HTTPS_PROXY=http://192.168.31.101:2080
 开发环境用mise来管理 环境尽可能新 尽量用流行的包
+
+## GitLab Custom Executor（实验性）
+
+[ADR-0019](docs/adr/0019-gitlab-snapshot-runner.md) 增加独立入口 `yzc-runner`。
+单 Manager 使用同一配置目录的 runner.toml 将受信 GitLab 实例和项目 ID
+映射到独立 ci-jvm 项目。config 固定已发布 head，prepare 使用 restore 租约和
+仅含主机规则的网络恢复，run 通过非 PTY stdin 执行 GitLab 生成的所有阶段。
+cleanup 和 gc 只处理本 Manager 记录的实例。未确认执行结果时禁止重放。
+[部署和验收](examples/gitlab-runner/README.md) 尚缺真实 GitLab 和 Aliyun 联调证据。

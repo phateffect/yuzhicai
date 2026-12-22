@@ -13,7 +13,7 @@ const require = createRequire(import.meta.url);
 const fingerprintTag = "yuzhicai-spec";
 const installTools = [
   "apt-get update",
-  "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates curl docker.io docker-cli iptables extrepo",
+  "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates curl docker.io docker-cli iptables extrepo gcc libc6-dev zlib1g-dev binutils",
   "extrepo enable mise",
   "apt-get update",
   "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mise",

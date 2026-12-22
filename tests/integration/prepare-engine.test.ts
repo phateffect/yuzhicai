@@ -74,6 +74,23 @@ describe("PrepareEngine", () => {
     expect(JSON.stringify(descriptor)).not.toContain("real-canary");
   });
 
+  it.each([1, 2])("stops on failed prepare pass %i without replacing the head", async (failOn) => {
+    const head = await engine.prepare("app");
+    let calls = 0;
+    backend.execHandler = ({ argv }) => {
+      if (argv.join(" ") === "mise run prepare" && ++calls === failOn) {
+        return { exitCode: 1, stdout: "", stderr: "pass failed" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    await expect(engine.prepare("app")).rejects.toThrow(/pass failed/);
+    expect(calls).toBe(failOn);
+    expect(backend.snapshotNames).toHaveLength(1);
+    expect(getSnapshotHead(db, "app", "aliyun")?.snapshotId).toBe(head.id);
+    expect(backend.destroyed).toHaveLength(2);
+    expect(listLeases(db)).toEqual([]);
+  });
+
   it("records provenance metadata with preparedBy and branch", async () => {
     const descriptor = await engine.prepare("app");
     const metadata = JSON.parse(getSnapshot(db, descriptor.id)?.metadata ?? "{}") as {
@@ -97,6 +114,16 @@ describe("PrepareEngine", () => {
     await engine.prepare("app");
     await engine.prepare("app");
     await engine.prepare("app", { clean: true });
+    const steps = backend.commands.filter(c => c.argv[0] === "mise" || c.argv[0] === "sync");
+    const cycle = ["mise --yes trust", "mise install", "trust Aliyun egress CA in project JDK",
+      "mise run prepare (1/2)", "mise run prepare (2/2)", "sync"];
+    expect(steps.map(c => c.label ?? c.argv.join(" "))).toEqual([...cycle, ...cycle, ...cycle]);
+    const passes = steps.filter(c => c.argv.join(" ") === "mise run prepare");
+    expect(passes).toHaveLength(6);
+    for (const pass of passes) {
+      expect(pass.cwd).toBe("/workspace/app");
+      expect(pass.env).toEqual(passes[0]!.env);
+    }
     const kinds = backend.operations.map((operation) => operation.split(":")[0]);
     expect(kinds).toEqual([
       "create", "snapshot", "destroy",

@@ -95,6 +95,8 @@ describe("Aliyun managed templates", () => {
     expect(tools).not.toContain("github.com/jdx/mise");
     expect(tools).toContain("docker.io");
     expect(tools).toContain("docker-cli");
+    const install = tools.split(" && ").find(step => step.includes("apt-get install") && step.includes("docker-cli"));
+    expect(install?.split(/\s+/)).toEqual(expect.arrayContaining(["gcc", "libc6-dev", "zlib1g-dev", "binutils"]));
     expect(tools).toContain("iptables");
     expect(tools).toContain("usermod -aG docker user");
     expect(tools).toContain("docker --version");

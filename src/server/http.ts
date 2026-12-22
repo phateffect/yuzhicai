@@ -1,3 +1,4 @@
+import type { DeliverySelection } from "./protocol.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { InvalidRequestError, NoHeadError, UnknownProjectError, type DeliveryResult, type ProjectInfo } from "./delivery.js";
@@ -10,7 +11,7 @@ export interface BuilderHttpOptions {
   /** `host:port`; port 0 picks a free port. */
   listen: string;
   inspect(name: string): ProjectInfo | null;
-  deliver(name: string, options: { branch?: string; newBranch?: string }, signal: AbortSignal): Promise<DeliveryResult>;
+  deliver(name: string, options: DeliverySelection, signal: AbortSignal): Promise<DeliveryResult>;
   signal?: AbortSignal;
 }
 
@@ -65,9 +66,10 @@ export async function startBuilderHttp(options: BuilderHttpOptions): Promise<Bui
       return reply(response, 400, { error: "Expected a JSON object" });
     }
     const entries = Object.entries(body as Record<string, unknown>);
-    const unknown = entries.filter(([key]) => key !== "branch" && key !== "newBranch");
+    const unknown = entries.filter(([key]) => key !== "branch" && key !== "newBranch" && key !== "prepared");
     if (unknown.length) return reply(response, 400, { error: `Unknown request fields: ${unknown.map(([key]) => key).join(", ")}` });
-    const { branch, newBranch } = body as Record<string, unknown>;
+    const { branch, newBranch, prepared } = body as Record<string, unknown>;
+    if (prepared !== undefined && typeof prepared !== "boolean") return reply(response, 400, { error: "prepared must be a boolean" });
     if (branch !== undefined && typeof branch !== "string") return reply(response, 400, { error: "branch must be a string" });
     if (newBranch !== undefined && typeof newBranch !== "string") return reply(response, 400, { error: "newBranch must be a string" });
 
@@ -77,6 +79,7 @@ export async function startBuilderHttp(options: BuilderHttpOptions): Promise<Bui
     const signal = options.signal ? AbortSignal.any([options.signal, disconnected.signal]) : disconnected.signal;
     try {
       const result = await options.deliver(name, {
+        ...(prepared ? { prepared } : {}),
         ...(branch !== undefined ? { branch } : {}),
         ...(newBranch !== undefined ? { newBranch } : {}),
       }, signal);

@@ -97,9 +97,7 @@ export async function startBuilderServer(options: BuilderServerOptions): Promise
     inspect: (name) => projectInfo(deliveryOptions, name),
     deliver: (name, request, signal) => schedule(name, () => deliverSandbox({
       ...deliveryOptions, signal,
-      project: name,
-      ...(request.branch !== undefined ? { branch: request.branch } : {}),
-      ...(request.newBranch !== undefined ? { newBranch: request.newBranch } : {}),
+      project: name, ...request,
     })),
     ...(options.signal ? { signal: options.signal } : {}),
   });

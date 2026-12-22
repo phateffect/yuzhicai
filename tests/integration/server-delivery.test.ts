@@ -57,6 +57,14 @@ async function prepareHead(): Promise<void> {
 }
 
 describe("deliverSandbox", () => {
+  it("delivers a prepared head without build secrets or repeated preparation", async () => {
+    await prepareHead();
+    backend.commands.length = 0;
+    await deliverSandbox({ ...deliveryOptions(), env: {}, project: "app", prepared: true });
+    expect(backend.commands.map(c => c.argv)).toEqual([["git", "rev-parse", "HEAD"]]);
+    expect(backend.appliedNetworks.at(-1)?.headers).toEqual({});
+  });
+
   it("restores the head, checks out the requested branch, prepares and clears credentials", async () => {
     await prepareHead();
     const head = getSnapshot(db, getSnapshotHead(db, "app", "aliyun")!.snapshotId)!;
@@ -85,6 +93,7 @@ describe("deliverSandbox", () => {
       ["mise", "run", "prepare"],
       ["git", "rev-parse", "HEAD"],
     ]));
+    expect(argv.filter(args => args.join(" ") === "mise run prepare")).toHaveLength(1);
     for (const command of backend.commands.slice(start)) {
       expect(command.cwd).toBe("/workspace/app");
       expect(command.env?.NO_PROXY).toContain("git.example.test");

@@ -110,7 +110,7 @@ export class PrepareEngine {
       }).id;
 
       await this.#execute(backend, sandbox, { ...hostsInitialization(this.options.config.defaults.hosts), env }, jobId, lease, logger);
-      for (const command of workspaceCommands(project, previous ? { clone: false } : { clone: true }, secrets.length > 0)) {
+      for (const command of workspaceCommands(project, { build: previous ? "incremental" : "clean" }, secrets.length > 0)) {
         await this.#execute(backend, sandbox, { ...command, env }, jobId, lease, logger);
       }
       await this.#execute(backend, sandbox, shellInitialization(project, env), jobId, lease, logger);

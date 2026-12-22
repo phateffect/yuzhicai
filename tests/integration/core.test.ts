@@ -308,6 +308,7 @@ describe("Yuzhicai environment consumption", () => {
       ["mise", "install"],
       ["mise", "run", "prepare"],
     ]));
+    expect(argv.filter(args => args.join(" ") === "mise run prepare")).toHaveLength(1);
     // 3. Every earlier credential is replaced by what the runtime phase selects ...
     expect(applied).toHaveBeenCalledTimes(1);
     expect(applied.mock.calls[0]?.[1].headers).toEqual({ "nexus.example.test": { Authorization: expect.stringMatching(/^Basic /) } });
@@ -452,6 +453,77 @@ describe("Yuzhicai environment consumption", () => {
     const capabilities = backend.capabilities();
     vi.spyOn(backend, "capabilities").mockReturnValue({ ...capabilities, pty: false });
     await expect(core.run({ project: "app", command: ["bash"], pty: true })).rejects.toBeInstanceOf(UnsupportedCapabilityError);
+    expect(backend.operations).toEqual([]);
+  });
+
+  it("does not resolve build secrets on warm create and applies only runtime access", async () => {
+    config.authorizations = structuredClone(privateAuthorizations);
+    config.projects.app = privateProject();
+    core = newCore({ NEXUS_PASSWORD: "runtime-canary" });
+    seedSnapshot();
+    const restore = vi.spyOn(backend, "restore");
+    await core.create({ project: "app" });
+    expect(restore.mock.calls[0]![1].network.headers).toEqual({});
+    expect(Object.keys(backend.appliedNetworks[0]!.headers)).toEqual(["nexus.example.test"]);
+    expect(JSON.stringify(core.sandboxes())).not.toContain("runtime-canary");
+  });
+
+  it("builds a missing head once with two prepare passes unless disabled", async () => {
+    await expect(core.create({ project: "app", ifMissing: "fail" })).rejects.toThrow();
+    expect(backend.operations).toEqual([]);
+    await core.create({ project: "app" });
+    expect(backend.commands.filter(c => c.argv.join(" ") === "mise run prepare")).toHaveLength(2);
+    expect(backend.snapshotNames).toHaveLength(1);
+    expect(backend.destroyed).toEqual(["vm-1"]);
+    expect(core.sandboxes()).toMatchObject([{ sandboxId: "vm-2" }]);
+  });
+
+  it("excludes foreground deliveries and serializes concurrent destroys", async () => {
+    seedSnapshot();
+    registerManagedSandbox(db, {
+      id: "other", backendId: "aliyun", providerSandboxRef: "foreign", jobId: null, status: "delivered",
+      createdAt: new Date().toISOString(), expiresAt: null, metadata: "{}",
+    });
+    await expect(core.destroy("foreign")).rejects.toThrow();
+    const descriptor = await core.detach({ project: "app" });
+    expect(core.sandboxes()).toEqual([descriptor]);
+    const first = core.destroy(descriptor.sandboxId);
+    await expect(newCore().destroy(descriptor.sandboxId)).rejects.toThrow(/in progress/);
+    await first;
+    expect(backend.destroyed).toEqual([descriptor.sandboxId]);
+  });
+
+  it("rejects empty commit evidence before handing over a detached sandbox", async () => {
+    seedSnapshot();
+    backend.execHandler = () => ({ exitCode: 0, stdout: "", stderr: "" });
+    await expect(core.create({ project: "app" })).rejects.toThrow(/commit/);
+    expect(core.sandboxes()).toEqual([]);
+    expect(backend.destroyed).toEqual(["vm-1"]);
+  });
+
+  it("keeps independent detached records across clients and retries failed destruction", async () => {
+    seedSnapshot();
+    const first = await core.create({ project: "app" });
+    const second = await core.create({ project: "app" });
+    expect(first.sandboxId).not.toBe(second.sandboxId);
+    const client = newCore({});
+    await client.recover();
+    expect(client.sandboxes()).toHaveLength(2);
+    vi.spyOn(backend, "destroy").mockRejectedValueOnce(new Error("busy"));
+    await expect(client.destroy(first.sandboxId)).rejects.toThrow("busy");
+    expect(client.sandboxes()).toHaveLength(2);
+    await client.destroy(first.sandboxId);
+    expect(client.sandboxes()).toEqual([second]);
+    config.backend!.teamId = "another-team";
+    expect(client.sandboxes()).toEqual([]);
+    await expect(client.destroy(second.sandboxId)).rejects.toThrow();
+    expect(backend.destroyed).toEqual([first.sandboxId]);
+  });
+
+  it("rejects create before cold prepare when lifetime is unverified", async () => {
+    const capabilities = backend.capabilities();
+    backend.capabilities = () => ({ ...capabilities, sandboxLifetimeIndependentOfClient: null });
+    await expect(core.create({ project: "app" })).rejects.toBeInstanceOf(UnsupportedCapabilityError);
     expect(backend.operations).toEqual([]);
   });
 

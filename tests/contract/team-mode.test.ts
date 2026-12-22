@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { CommandExitError, Sandbox } from "e2b";
@@ -66,6 +68,19 @@ async function curlExitCode(instance: { commands: { run(command: string): Promis
   }
 }
 
+// Client-side curl diagnostics cannot observe headers rewritten downstream by the egress proxy.
+const echoHost = "httpbin.org";
+async function echoedProbe(sandbox: Sandbox): Promise<string | undefined> {
+  const nonce = randomUUID();
+  const result = await sandbox.commands.run(
+    `curl --noproxy '*' -fsS --max-time 10 -H 'x-yzc-control: ${nonce}' https://${echoHost}/headers?nonce=${nonce}`,
+  );
+  const { headers } = JSON.parse(result.stdout);
+  const values = new Headers(headers);
+  if (values.get("x-yzc-control") !== nonce) throw new Error("Invalid or cached echo response");
+  return values.get("x-yzc-probe") ?? undefined;
+}
+
 async function eventually(operation: () => Promise<boolean>, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
@@ -123,27 +138,50 @@ describe.skipIf(process.env.YZC_RUN_ALIYUN_CONTRACT !== "1")("real Aliyun E2B te
       await Sandbox.updateNetwork(sandbox.id, { allowInternetAccess: true, rules: {} }, connection);
       await eventually(async () => (await curlExitCode(connected, "https://example.com")) === 0);
 
-      // 0.2b Credential-injection routing under the member key: the transform rule must add
-      // the probe request header to traffic for example.com. `curl -v` prints sent headers on stderr.
       const marker = `yzc-${randomUUID()}`;
       await Sandbox.updateNetwork(sandbox.id, {
         allowInternetAccess: true,
-        rules: { "example.com:443": [{ transform: { headers: { "x-yzc-probe": marker } } }] },
+        rules: { [echoHost + ":443"]: [{ transform: { headers: { "x-yzc-probe": marker } } }] },
       }, connection);
-      await eventually(async () => {
-        const response = await connected.commands.run(
-          `curl -sv --max-time 10 -o /dev/null https://example.com 2>&1 | grep -F "x-yzc-probe: ${marker}"`,
-        ).then(
-          (result) => ({ exitCode: result.exitCode, stdout: result.stdout }),
-          (error: unknown) => {
-            if (error instanceof CommandExitError) return { exitCode: error.exitCode, stdout: error.stdout };
-            throw error;
-          },
-        );
-        return response.exitCode === 0 && response.stdout.includes(marker);
-      }, 60_000);
+      await eventually(async () => await echoedProbe(connected) === marker, 60_000);
+      await Sandbox.updateNetwork(sandbox.id, { allowInternetAccess: true, rules: {} }, connection);
+      expect(await echoedProbe(connected)).toBeUndefined();
     } finally {
       await cleanup(sandboxes.map((sandbox) => driver.destroy(sandbox)));
+    }
+  });
+
+  it("retains runtime authentication and permits reconnection after the restoring process exits", { timeout: 600_000 }, async () => {
+    const template = process.env.YZC_ALIYUN_TEMPLATE;
+    if (!template) throw new Error("Set YZC_ALIYUN_TEMPLATE");
+    const config = aliyunBackend(template, 300_000);
+    const driver = new AliyunE2BDriver(config);
+    const sandboxes: SandboxRef[] = [];
+    const snapshots: SnapshotRef[] = [];
+    try {
+      const base = await driver.create(template, { network: emptyNetwork() });
+      sandboxes.push(base);
+      const snapshot = await driver.snapshot(base, randomUUID());
+      snapshots.push(snapshot);
+      await driver.destroy(base);
+      sandboxes.pop();
+
+      const marker = `yzc-${randomUUID()}`;
+      const script = fileURLToPath(new URL("./detached-client.ts", import.meta.url));
+      const child = spawnSync(process.execPath, [
+        "--import", "tsx", script, JSON.stringify(config), snapshot.ref, echoHost, marker,
+      ], { encoding: "utf8", timeout: 150_000 });
+      const id = /^sandbox=(\S+)$/m.exec(child.stdout ?? "")?.[1];
+      if (!id) throw new Error("Restoring process returned no sandbox ID");
+      sandboxes.push({ id });
+      expect(child.status).toBe(0);
+      const connection = memberConnection();
+      const connected = await Sandbox.connect(id, { ...connection, timeoutMs: 180_000 });
+      await eventually(async () => await echoedProbe(connected) === marker, 60_000);
+      await Sandbox.updateNetwork(id, { allowInternetAccess: true, rules: {} }, connection);
+      expect(await echoedProbe(connected)).toBeUndefined();
+    } finally {
+      await cleanupSandboxesThenSnapshots(sandboxes, snapshots, driver);
     }
   });
 
@@ -195,7 +233,10 @@ describe.skipIf(process.env.YZC_RUN_ALIYUN_CONTRACT !== "1")("real Aliyun E2B te
       expect((await builder.exec(first, { argv: ["sh", "-c", `printf "[tasks.prepare]\\nrun = \\"touch .yzc-prepare-marker\\"\\n" > "${workspace}/mise.toml"`] })).exitCode).toBe(0);
       expect((await builder.exec(first, { argv: ["mise", "--yes", "trust"], cwd: workspace })).exitCode).toBe(0);
       expect((await builder.exec(first, { argv: ["mise", "install"], cwd: workspace })).exitCode).toBe(0);
-      expect((await builder.exec(first, { argv: ["mise", "run", "prepare"], cwd: workspace })).exitCode).toBe(0);
+      for (const pass of [1, 2]) {
+        const result = await builder.exec(first, { argv: ["mise", "run", "prepare"], cwd: workspace });
+        expect(result.exitCode, `prepare pass ${pass}`).toBe(0);
+      }
       const head = await builder.snapshot(first, "team-cycle-head", "yzc-team-cycle-head");
       snapshots.push(head);
       await builder.destroy(first);
@@ -210,7 +251,10 @@ describe.skipIf(process.env.YZC_RUN_ALIYUN_CONTRACT !== "1")("real Aliyun E2B te
       expect((await builder.exec(second, { argv: ["git", "-C", workspace, "checkout", branch] })).exitCode).toBe(0);
       expect((await builder.exec(second, { argv: ["git", "-C", workspace, "reset", "--hard", `origin/${branch}`] })).exitCode).toBe(0);
       expect((await builder.exec(second, { argv: ["mise", "install"], cwd: workspace })).exitCode).toBe(0);
-      expect((await builder.exec(second, { argv: ["mise", "run", "prepare"], cwd: workspace })).exitCode).toBe(0);
+      for (const pass of [1, 2]) {
+        const result = await builder.exec(second, { argv: ["mise", "run", "prepare"], cwd: workspace });
+        expect(result.exitCode, `prepare pass ${pass}`).toBe(0);
+      }
       const head2 = await builder.snapshot(second, "team-cycle-head-2", "yzc-team-cycle-head-2");
       snapshots.push(head2);
       await builder.destroy(second);

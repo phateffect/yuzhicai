@@ -1,4 +1,4 @@
-import { Writable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { AliyunE2BDriver } from "../../src/backends/e2b/aliyun.js";
 import { parseConfig, type AliyunBackendSpec, type AliyunTemplateSpec } from "../../src/config/schema.js";
@@ -275,4 +275,31 @@ it("releases a local attachment without killing the transferred sandbox", async 
   const [id, connection] = sdk.connect.mock.calls[0]!;
   expect(id).toBe(ref.id);
   expect(connection.apiKey).toBe(env.E2B_API_KEY);
+});
+
+it("kills the non-PTY stdin command when the driver is cancelled", async () => {
+  const { driver, sandbox } = fixture();
+  const ref = await driver.connect({ id: "vm-1" });
+  const controller = new AbortController();
+  const kill = vi.fn().mockResolvedValue(true);
+  sandbox.commands.run.mockResolvedValue({
+    sendStdin: async () => controller.abort(), closeStdin: async () => {},
+    wait: () => new Promise(() => {}), kill,
+  });
+  await expect(driver.exec(ref, {
+    argv: ["bash", "-s"], stdin: Readable.from(["hello"]), signal: controller.signal,
+  })).rejects.toThrow();
+  expect(kill).toHaveBeenCalledOnce();
+});
+
+it("cancels the remote command on failed stdin delivery", async () => {
+  const { driver, sandbox } = fixture();
+  const ref = await driver.connect({ id: "vm-1" });
+  const kill = vi.fn().mockResolvedValue(true);
+  sandbox.commands.run.mockResolvedValue({
+    sendStdin: async () => { throw Error("lost"); },
+    wait: () => new Promise(() => {}), kill,
+  });
+  await expect(driver.exec(ref, { argv: ["bash", "-s"], stdin: Readable.from(["hello"]) })).rejects.toThrow();
+  expect(kill).toHaveBeenCalledOnce();
 });

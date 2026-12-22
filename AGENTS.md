@@ -61,20 +61,21 @@ Use `HTTPS_PROXY=http://192.168.31.101:2080` only for downloads when needed. Nev
 - Projects are always trusted. Authorizations enter a project only by explicit attachment to one of its phases (ADR-0017); the `trusted` TOML key is ignored while existing configurations migrate.
 - The builder server authenticates members with a deployment bearer token over HTTPS only, never receives member credentials, and its responses carry only sandbox or snapshot references. It fetches from Git and never pushes.
 - Use exact hosts in project network rules. With no network profile configured, managed Aliyun VPC templates rely on provider routing and security groups. Optional host rules apply on create, restore and delivery.
-- A delivered sandbox keeps only the member's runtime-phase credentials. In standalone mode, restore with the snapshot phase, refresh Git and mise, then clear every credential and apply the runtime phase before delivery (ADR-0012). In team mode, the builder builds with the snapshot phase, clears every credential while preserving host restrictions before handing a sandbox over, and the member applies the runtime phase on connect (ADR-0015).
+- A delivered sandbox keeps only the member's runtime-phase credentials. Plain `create` keeps the prepared commit and restores with host rules only, skipping build credentials and Git/mise refresh in both modes (ADR-0018). For standalone runs and branch requests, restore with the snapshot phase, refresh Git and mise, then clear every credential and apply the runtime phase before delivery (ADR-0012). In team mode, the builder builds with the snapshot phase, clears every credential while preserving host restrictions before handing a sandbox over, and the member applies the runtime phase on connect (ADR-0015).
 - Use explicit, environment-referenced credentials for template management (`aliyunAccessKeySecret` must be an `env:` reference). Reject missing credentials before calling Alibaba Cloud OpenAPI. Keep them out of template build steps and guest config.
 - Recompile network policy from the current phase on every create, restore and delivery.
-- Fail closed on unverified capabilities. Do not enable detached Run without independent-lifetime, external-access and persistent-authentication proof. Foreground Run owns the sandbox until the command exits.
+- Fail closed on unverified capabilities. Do not enable create or detached Run without independent-lifetime, external-access and persistent-authentication proof. Foreground Run owns the sandbox until the command exits.
 - Unit doubles and fake backends are not real Provider contract evidence.
 
 ## Reliability
 
+- For clean and incremental snapshot builds, install tools once and run `mise run prepare` twice consecutively in the same workspace (ADR-0020). Stop on either failure. Keep run and branch refreshes single-pass.
 - Only publish after every prepare step succeeds.
 - Keep old heads on failure and verify snapshot ordering and prepare lease ownership in the publication `IMMEDIATE` transaction.
 - Use SQLite leases for cross-process exclusion; p-queue alone is insufficient.
 - Reuse the latest ready, unexpired snapshot head per project and backend; provenance metadata is informational only (ADR-0016).
 - Recheck pins, active leases and delivered sandboxes when claiming a snapshot for GC.
-- Do not destroy delivered sandboxes during recovery.
+- Do not destroy delivered sandboxes during recovery. Explicit destroy is limited to detached records owned by this state directory, provider, region and Team.
 
 ## Changes
 
@@ -83,3 +84,9 @@ Use `HTTPS_PROXY=http://192.168.31.101:2080` only for downloads when needed. Nev
 - Keep `README.md`, `SPEC.md`, `AGENTS.md` and `docs/capability-validation.md` consistent with actual behavior.
 - Record important decisions as short ADRs in `docs/adr`.
 - Do not initialize Git, commit, push or create unrelated artifacts unless the user asks.
+
+## Experimental GitLab adapter
+
+- Keep GitLab protocol and lifecycle handling in `src/runner` (ADR-0019). Use the existing Aliyun registry and restore lease. A dedicated ci-jvm project supplies the trusted head.
+- Authorize from JOB_RESPONSE_FILE against the Manager mapping. Never persist the response or script, forward Manager credentials, replay ambiguous executions or snapshot Job sandboxes. Only GitLab-generated scripts carry GitLab Job credentials.
+- See examples/gitlab-runner for deployment and pending real acceptance checks.

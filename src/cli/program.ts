@@ -175,6 +175,30 @@ export async function runCli(
       }));
     });
 
+  program.command("create <project>")
+    .description("create an independent sandbox at the prepared commit (requires detached support)")
+    .option("--branch <branch>", "fetch and prepare this remote branch")
+    .option("--new-branch <branch>", "prepare a sandbox-local branch from --branch or the project default")
+    .option("--network <profile>", "override runtime host rules")
+    .option("--fail-if-missing", "do not prepare a missing snapshot")
+    .action(async (project: string, options: { branch?: string; newBranch?: string; network?: string; failIfMissing?: boolean }) => {
+      const { core } = await getRuntime(program.opts());
+      const { failIfMissing, ...launch } = options;
+      output.data(await core.create({ project, ...launch, ifMissing: failIfMissing ? "fail" : "prepare" }));
+    });
+
+  program.command("sandboxes").description("list locally tracked independent sandboxes").action(async () => {
+    const { core } = await getRuntime(program.opts());
+    output.data(core.sandboxes());
+  });
+
+  program.command("destroy <sandbox-id>").description("destroy a locally tracked independent sandbox")
+    .action(async (id: string) => {
+      const { core } = await getRuntime(program.opts());
+      await core.destroy(id);
+      output.data({ sandboxId: id, status: "destroyed" }, `Destroyed ${id}\n`);
+    });
+
   program.command("run <project> [command...]")
     .description("run a foreground command, or deliver a detached sandbox when supported")
     .option("--ref <ref>", "branch, tag or commit (standalone only)")

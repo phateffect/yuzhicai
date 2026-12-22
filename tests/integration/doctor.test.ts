@@ -43,6 +43,19 @@ const memberConfig = () => parseConfig({
   } },
 });
 
+describe("Node.js minimum version", () => {
+  it.each([["23.9.0", "fail"], ["24.0.0", "pass"], ["26.15.0", "pass"]])("checks Node %s", async (version, expected) => {
+    const original = Object.getOwnPropertyDescriptor(process.versions, "node")!;
+    try {
+      Object.defineProperty(process.versions, "node", { ...original, value: version });
+      const checks = await runDoctor({ config: builderConfig(), db, backend: () => backend });
+      expect(checks.find(check => check.name === "runtime.node")?.status).toBe(expected);
+    } finally {
+      Object.defineProperty(process.versions, "node", original);
+    }
+  });
+});
+
 describe("runDoctor roles", () => {
   it("warns when a builder build interval exceeds the snapshot lifetime", async () => {
     const checks = await runDoctor({ config: builderConfig("14d"), db, backend: () => backend });

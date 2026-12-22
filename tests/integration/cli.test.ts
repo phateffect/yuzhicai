@@ -395,6 +395,40 @@ describe("yzc CLI", () => {
     expect(run.stderr).not.toContain("Error:");
   });
 
+  it("creates at the warm commit without Git fetch or a second prepare", async () => {
+    const result = await invoke(["create", "app", "--json"], seedSnapshot());
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ sandboxId: "vm-1", snapshotRef: "opaque:snapshot-1" });
+    expect(result.backend.commands.map(c => c.argv[0])).toEqual(["sh", "git"]);
+    expect(result.backend.destroyed).toEqual([]);
+  });
+
+  it("refreshes a requested branch and prepares a local branch", async () => {
+    const result = await invoke(["create", "app", "--branch", "main", "--new-branch", "feature/x"], seedSnapshot());
+    expect(result.exitCode).toBe(0);
+    expect(result.backend.commands.map(c => c.argv)).toEqual(expect.arrayContaining([
+      ["git", "checkout", "-B", "feature/x", "origin/main"], ["mise", "run", "prepare"],
+    ]));
+    const invalid = await invoke(["create", "app", "--branch", "a..b"]);
+    expect(invalid.exitCode).toBe(2);
+    expect(invalid.backend.operations).toEqual([]);
+  });
+
+  it("lists and destroys only locally owned detached sandboxes", async () => {
+    const seed = async (runtime: CliRuntime) => {
+      seedSnapshot()(runtime);
+      await runtime.core.create({ project: "app" });
+    };
+    const listed = await invoke(["sandboxes", "--json"], seed);
+    expect(JSON.parse(listed.stdout)).toMatchObject([{ sandboxId: "vm-1", project: "app" }]);
+    const removed = await invoke(["destroy", "vm-1", "--json"], seed);
+    expect(JSON.parse(removed.stdout)).toEqual({ sandboxId: "vm-1", status: "destroyed" });
+    expect(removed.backend.destroyed).toEqual(["vm-1"]);
+    const unknown = await invoke(["destroy", "foreign"], seed);
+    expect(unknown.exitCode).not.toBe(0);
+    expect(unknown.backend.destroyed).toEqual([]);
+  });
+
   it("returns a descriptor for detached run only when supported", async () => {
     const run = await invoke(["run", "app", "--detach", "--json"], seedSnapshot());
     expect(run.exitCode).toBe(0);
