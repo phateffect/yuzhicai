@@ -1024,6 +1024,8 @@ yzc build --template
 
 `yzc build` 按 `[backend]` 生成可用的 Template。存在 `[backend.image]` 时，先用 Provider 内置的 Dockerfile（`images/<provider>/Dockerfile`，暂不支持指定）和 Docker 或 Podman 构建镜像，安装默认 mise 工具与 `extraMiseTools`，打上 `tag`，并在 `push = true`（默认）时推送到 `tag` 指向的仓库。随后为 `[backend.template]` 的每个 spec 构建一个新的 Template 版本并等待 ready；每个 spec 都使用 `image.tag`，因此跳过安装步骤。`--image` 只构建镜像，`--template` 只构建 Template，`--no-push` 不推送。推送和 Template 拉取私有仓库时使用 `[backend.imageRegistry.auth]`：密码在控制面解析后经标准输入传给引擎，只写入构建后即删除的临时凭据文件。
 
+阿里云官方基础镜像的 Template 安装步骤和内置 Dockerfile 均安装 `gcc`、`libc6-dev`、`zlib1g-dev` 和 `binutils`。项目通过 mise 选择 JDK。外部自定义镜像自行提供工具链。
+
 未配置 `engine` 时依次通过 `docker info`、`podman info` 探测首个可用引擎。单个 `proxy` 同时用于 HTTP 和 HTTPS，不接受嵌入凭证。平台固定为 `linux/amd64`，无需声明。`buildTimeoutMs` 控制等待构建租约和 Provider ready 的最长时间，默认 `1200000` 毫秒。Template 管理使用 `aliyunAccessKeyId` 与 `aliyunAccessKeySecret` 引用的 RAM 凭证，缺少时在调用 OpenAPI 前拒绝。
 
 ```bash

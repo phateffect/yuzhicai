@@ -12,6 +12,7 @@ RUN export HTTP_PROXY="${BUILD_HTTP_PROXY:-}" HTTPS_PROXY="${BUILD_HTTPS_PROXY:-
  && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl docker.io docker-cli docker-compose extrepo iptables \
+      gcc libc6-dev zlib1g-dev binutils \
  && extrepo enable mise \
  && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mise \

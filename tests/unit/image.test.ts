@@ -109,6 +109,12 @@ async function fakeEngines() {
 }
 
 describe("image build plan", () => {
+  it("installs the native toolchain in the built-in Aliyun image", async () => {
+    const dockerfile = await readFile(new URL("../../images/aliyun/Dockerfile", import.meta.url), "utf8");
+    const install = dockerfile.replaceAll("\\\n", " ").split("&&").find(step => step.includes("apt-get install") && step.includes("docker-cli"));
+    expect(install?.split(/\s+/)).toEqual(expect.arrayContaining(["gcc", "libc6-dev", "zlib1g-dev", "binutils"]));
+  });
+
   it("uses the provider's built-in Dockerfile and the regional official base image", () => {
     const plan = imageBuildPlan(parseConfig({
       backend: {

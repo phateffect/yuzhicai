@@ -415,3 +415,82 @@ All six builds produced native runners, reused the 187 unit results and
 passed both integration tests with 79.30% reported coverage. The 16c16g
 median wall time was 230.14 s versus 213.981 s on 16c32g. No trial sandbox
 remained.
+
+### Native prebuild experiment (2026-12-22)
+
+Two isolated 16c16g preparation sandboxes started from the same trusted
+kt-mixer snapshot at c4a6bc02. Both installed GCC and headers, ran mise
+install once and ran mise run prepare twice. B also ran quarkusBuild with
+the native flags below (169 s, including 140 s of image generation).
+The build directory measured 14 MiB on A and 829 MiB on B. Both snapshots
+were confirmed Available by provider ID and source sandbox after the initial
+wait timed out. The original project head was unchanged.
+
+Each measurement restored a fresh sandbox. Edits were confined to that
+sandbox. Both native commands used CI=true and QUARKUS_NATIVE_DEBUG_ENABLED=false.
+The times below cover only the Gradle invocation, excluding restore,
+checkout, and artifact transfer.
+
+```sh
+mise exec -- ./gradlew quarkusIntTest -Dquarkus.native.enabled=true \
+  -Dquarkus.package.jar.enabled=false --no-daemon --console=plain --info
+```
+
+| Input | A seconds | B seconds | B image generation |
+| --- | --- | --- | --- |
+| Unchanged | 209.03 | 48.96 | Skipped |
+| DispatchMetricsTest timestamp edit | 217.46 | 48.98 | Skipped |
+| IllegalArgumentExceptionMapper log message edit | 220.15, 188.55, 177.51 | 189.14, 179.93, 181.51 | Ran all three times |
+| Add opentest4j 1.3.0 to runtimeOnly | 252.10 | 180.94 | Ran |
+| Force jctools-core 4.0.5 to 4.0.7 | 201.07 | 190.80 | Ran |
+
+All 14 timed trials and a B dependency verification run passed the same
+two native integration tests. The unit suite was outside the timed command.
+On both skips, quarkusAppPartsBuild was UP-TO-DATE despite Gradle build
+cache storage being disabled for that task. The executable SHA-256 matched
+the restored binary. A changed application class or runtime classpath
+invalidated the task. During the version check the active native-image
+source directory and runner manifest used 4.0.7. Older staging files under
+quarkus-build still included 4.0.5. Concurrent builds and small samples
+limit timing comparisons. No benchmark sandbox remained.
+
+### Native toolchain in new templates (2026-12-22)
+
+Unit tests check the Debian package lists in the managed template request
+and the built-in Dockerfile. In a disposable linux/amd64 Podman container
+using the Beijing runtime/base:v0.0.52 image, installing gcc, libc6-dev,
+zlib1g-dev and binutils with --no-install-recommends allowed a C program
+to include stdio.h and zlib.h, link with -lz and print zlib version 1.3.1.
+GNU ld reported 2.44. This local check did not rebuild a cloud template.
+
+### Aliyun 16c16g toolchain rebuild (2026-12-22)
+
+The managed official-base template build took 56 s. A clean, dedicated CI
+workspace at kt-mixer c4a6bc02 verified all four packages before preparation.
+The two prepare passes took 362 and 171 s. The old snapshot already had
+GCC, binutils and libc6-dev. Its missing zlib header triggered apt installation.
+
+Five paired fresh restores ran check and quarkusIntTest with CI=true, native
+enabled, JAR packaging disabled and no Gradle daemon. Wall time includes
+restore through destruction via the backend, excluding GitLab and the Manager.
+CPU and memory cover Gradle. GC is the Native Image builder's reported time.
+
+| Snapshot | Run | Restore ms | Tool check and install ms | Native s | Gradle s | Wall s | Mean cores | Peak GiB | GC s |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| old | 1 | 976 | 6847 | 141 | 191.242 | 203.496 | 5.98 | 10.69 | 8.2 |
+| old | 2 | 1061 | 3904 | 121 | 168.329 | 177.069 | 6.53 | 10.63 | 8.2 |
+| old | 3 | 719 | 3799 | 120 | 169.161 | 176.998 | 6.45 | 10.79 | 7.8 |
+| old | 4 | 1054 | 4004 | 118 | 166.586 | 175.223 | 6.61 | 10.51 | 7.7 |
+| old | 5 | 648 | 3970 | 114 | 162.475 | 170.623 | 6.75 | 10.23 | 8.1 |
+| new | 1 | 2573 | 7 | 119 | 182.46 | 203.366 | 5.61 | 11.53 | 10.8 |
+| new | 2 | 1195 | 6 | 120 | 182.758 | 189.315 | 5.53 | 11.44 | 10.7 |
+| new | 3 | 1295 | 5 | 115 | 178.522 | 184.84 | 5.62 | 11.49 | 10.5 |
+| new | 4 | 1020 | 5 | 118 | 181.564 | 187.703 | 5.73 | 11.54 | 11.1 |
+| new | 5 | 580 | 5 | 119 | 181.396 | 187.834 | 5.61 | 11.42 | 11.0 |
+
+Median tool setup fell from 3970 to 5 ms. Median wall time rose from
+177.069 to 187.834 s. Runs 4 and 5 recorded AMD EPYC on the old snapshot
+and Intel Xeon on the new one, with matching Docker image IDs. The comparison
+does not isolate the effect of the template change. All ten runs reused
+187 unit results, passed both native integration tests and reported 79.30%
+instruction coverage. No benchmark sandbox remained.
