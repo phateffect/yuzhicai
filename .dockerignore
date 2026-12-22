@@ -1,0 +1,16 @@
+.git
+**/.env
+node_modules
+dist
+coverage
+tests
+docs
+images
+examples/gitlab-runner/gitlab-runner
+examples/gitlab-runner/yuzhicai-config
+examples/aliyun
+*.db
+*.db-shm
+*.db-wal
+examples/gitlab-runner/yzc-state.tgz
+examples/gitlab-runner/yzc-state.tgz.tmp

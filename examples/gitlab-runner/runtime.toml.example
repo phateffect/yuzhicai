@@ -2,3 +2,7 @@
 repository = "https://gitlab.example.com/team/message-service.git"
 branch = "main"
 workspace = "/builds/workspace"
+
+# Optional, only for prewarming a private repository (see authorizations.toml.example).
+# [projects.message-service-ci.snapshot]
+# authorizations = ["gitlab"]

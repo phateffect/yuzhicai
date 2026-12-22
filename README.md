@@ -398,5 +398,7 @@ See `SPEC.md`, `AGENTS.md`, `docs/adr/` and `docs/capability-validation.md` for 
 ## Experimental GitLab Custom Executor
 
 [Deploy and test yzc-runner](examples/gitlab-runner/README.md) with a dedicated
-ci-jvm project and Aliyun snapshot. GitLab runs all stages in one temporary
+ci-jvm project and Aliyun snapshot. The example includes a Docker Compose service
+that runs the dedicated GitLab Runner and driver in one container without a
+Docker socket. GitLab runs all stages in one temporary
 sandbox per Job. Real Runner, Docker isolation and performance validation are pending.

@@ -1,0 +1,12 @@
+# Copy to yuzhicai-config/config.toml on the deployment host (never into the image).
+# Use an existing CI template instead of [backend.template]: omit that table.
+[backend]
+provider = "aliyun"
+region = "cn-beijing"
+teamId = "replace-team"
+template = "replace-ci-template-id"
+apiKey = "env:E2B_API_KEY"
+timeoutMs = 1800000
+
+[defaults]
+retention = 3
