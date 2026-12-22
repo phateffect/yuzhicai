@@ -372,7 +372,7 @@ mise run prepare
 
 ### 9.2 mise run prepare
 
-负责准备项目开发环境。
+负责准备项目开发环境。项目任务须可重复执行、无需交互。每次全量或增量快照构建（含构建者定时任务）只安装一次工具，在同一沙箱、同一工作目录、同一 snapshot 阶段环境下连续执行两次 `mise run prepare`，中间不清理工作区。任一次失败立即停止，不发布新快照，保留原 head。运行和分支交付时的 Git 刷新仍只执行一次任务，普通 create 跳过刷新。详见 [ADR-0020](docs/adr/0020-two-pass-snapshot-prepare.md)。
 
 例如：
 
@@ -727,7 +727,9 @@ Checkout Default Branch
         │
 mise install
         │
-mise run prepare
+mise run prepare (1/2)
+        │
+mise run prepare (2/2)
         │
 Quiesce Environment
         │
@@ -757,7 +759,9 @@ Reset to Remote Default Branch
         │
 mise install
         │
-mise run prepare
+mise run prepare (1/2)
+        │
+mise run prepare (2/2)
         │
 Quiesce Environment
         │
@@ -1607,3 +1611,12 @@ No cooking. Just coding.
 
 网络不好的话用HTTPS_PROXY=http://192.168.31.101:2080
 开发环境用mise来管理 环境尽可能新 尽量用流行的包
+
+## GitLab Custom Executor（实验性）
+
+[ADR-0019](docs/adr/0019-gitlab-snapshot-runner.md) 增加独立入口 `yzc-runner`。
+单 Manager 使用同一配置目录的 runner.toml 将受信 GitLab 实例和项目 ID
+映射到独立 ci-jvm 项目。config 固定已发布 head，prepare 使用 restore 租约和
+仅含主机规则的网络恢复，run 通过非 PTY stdin 执行 GitLab 生成的所有阶段。
+cleanup 和 gc 只处理本 Manager 记录的实例。未确认执行结果时禁止重放。
+[部署和验收](examples/gitlab-runner/README.md) 尚缺真实 GitLab 和 Aliyun 联调证据。

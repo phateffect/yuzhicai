@@ -192,6 +192,7 @@ export class AliyunE2BDriver implements Backend {
       const stderr = command.stderr && streamRedactor(sensitive, (text) => { command.stderr!.write(text); });
       const options: CommandStartOpts = {
         timeoutMs: 0,
+        ...(command.user ? { user: command.user } : {}),
         ...(command.cwd ? { cwd: command.cwd } : {}),
         ...(command.env ? { envs: command.env } : {}),
         ...(command.signal ? { signal: command.signal } : {}),
@@ -211,14 +212,25 @@ export class AliyunE2BDriver implements Backend {
         });
         let rejectInput: (error: Error) => void;
         const inputFailure = new Promise<never>((_resolve, reject) => { rejectInput = reject; });
-        input.on("error", (error) => { rejectInput(error); });
+        let stopped = false;
+        const stop = (error: Error) => {
+          if (stopped) return;
+          stopped = true;
+          void handle.kill().catch(() => false);
+          rejectInput(error);
+        };
+        input.on("error", stop);
         const source = command.stdin;
         const sourceError = (error: Error) => input.destroy(error);
         source.on("error", sourceError);
-        source.pipe(input);
+        const abort = () => stop(command.signal!.reason);
+        command.signal?.addEventListener("abort", abort, { once: true });
+        if (command.signal?.aborted) abort();
+        else source.pipe(input);
         try {
           return output(await Promise.race([handle.wait(), inputFailure]));
         } finally {
+          command.signal?.removeEventListener("abort", abort);
           source.unpipe(input);
           source.removeListener("error", sourceError);
           input.destroy();

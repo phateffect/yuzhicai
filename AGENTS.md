@@ -69,6 +69,7 @@ Use `HTTPS_PROXY=http://192.168.31.101:2080` only for downloads when needed. Nev
 
 ## Reliability
 
+- For clean and incremental snapshot builds, install tools once and run `mise run prepare` twice consecutively in the same workspace (ADR-0020). Stop on either failure. Keep run and branch refreshes single-pass.
 - Only publish after every prepare step succeeds.
 - Keep old heads on failure and verify snapshot ordering and prepare lease ownership in the publication `IMMEDIATE` transaction.
 - Use SQLite leases for cross-process exclusion; p-queue alone is insufficient.
@@ -83,3 +84,9 @@ Use `HTTPS_PROXY=http://192.168.31.101:2080` only for downloads when needed. Nev
 - Keep `README.md`, `SPEC.md`, `AGENTS.md` and `docs/capability-validation.md` consistent with actual behavior.
 - Record important decisions as short ADRs in `docs/adr`.
 - Do not initialize Git, commit, push or create unrelated artifacts unless the user asks.
+
+## Experimental GitLab adapter
+
+- Keep GitLab protocol and lifecycle handling in `src/runner` (ADR-0019). Use the existing Aliyun registry and restore lease. A dedicated ci-jvm project supplies the trusted head.
+- Authorize from JOB_RESPONSE_FILE against the Manager mapping. Never persist the response or script, forward Manager credentials, replay ambiguous executions or snapshot Job sandboxes. Only GitLab-generated scripts carry GitLab Job credentials.
+- See examples/gitlab-runner for deployment and pending real acceptance checks.

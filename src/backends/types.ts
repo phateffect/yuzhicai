@@ -38,6 +38,7 @@ export interface SavedSnapshot extends SnapshotRef {
 
 export interface Command {
   argv: string[];
+  user?: string;
   label?: string;
   cwd?: string;
   env?: Record<string, string>;

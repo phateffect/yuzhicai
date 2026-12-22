@@ -1,0 +1,4 @@
+[projects.message-service-ci]
+repository = "https://gitlab.example.com/team/message-service.git"
+branch = "main"
+workspace = "/builds/workspace"

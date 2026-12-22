@@ -6,7 +6,8 @@
   "private": true,
   "packageManager": "pnpm@12.26.0",
   "bin": {
-    "yzc": "./dist/cli/main.js"
+    "yzc": "./dist/cli/main.js",
+    "yzc-runner": "./dist/runner/main.js"
   },
   "exports": {
     ".": "./dist/core/yuzhicai.js"

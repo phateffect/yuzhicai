@@ -93,6 +93,7 @@ describe("deliverSandbox", () => {
       ["mise", "run", "prepare"],
       ["git", "rev-parse", "HEAD"],
     ]));
+    expect(argv.filter(args => args.join(" ") === "mise run prepare")).toHaveLength(1);
     for (const command of backend.commands.slice(start)) {
       expect(command.cwd).toBe("/workspace/app");
       expect(command.env?.NO_PROXY).toContain("git.example.test");

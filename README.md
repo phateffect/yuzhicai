@@ -2,7 +2,7 @@
 
 > No cooking. Just coding. 拒绝现炒，开箱即码。
 
-A mise-native development environment snapshot manager. yuzhicai prepares a Git project with `mise install` and `mise run prepare`, saves the result as a native Aliyun snapshot, and restores independent development environments.
+A mise-native development environment snapshot manager. yuzhicai prepares a Git project with `mise install` and two consecutive runs of `mise run prepare`, saves the result as a native Aliyun snapshot, and restores independent development environments.
 
 ## Status
 
@@ -352,7 +352,9 @@ mise install
 mise run prepare
 ```
 
-yuzhicai does not infer languages or package managers. The project owns those tasks.
+For every clean or incremental snapshot build, including scheduled builds, yuzhicai installs tools once and runs `mise run prepare` twice in the same workspace without cleaning between passes. Both passes must succeed. A failure stops the build and preserves the previous head. Budget the sandbox timeout for both passes. A Git refresh for a run or branch delivery still invokes the task once. Plain create skips the refresh.
+
+Keep `mise run prepare` fast on repeat runs. Reuse downloaded dependencies and existing build outputs so the second pass can stabilize incremental build state at little extra cost. The project owns these tasks and chooses its tools.
 
 ## Tests
 
@@ -390,3 +392,9 @@ The team-mode prerequisite contracts additionally use `YZC_E2B_MEMBER_API_KEY` w
 - No Git push, SSH private keys, plaintext guest tokens, TLS-verification bypass, Shogun dependency or resident server is used.
 
 See `SPEC.md`, `AGENTS.md`, `docs/adr/` and `docs/capability-validation.md` for design decisions and current verification limits.
+
+## Experimental GitLab Custom Executor
+
+[Deploy and test yzc-runner](examples/gitlab-runner/README.md) with a dedicated
+ci-jvm project and Aliyun snapshot. GitLab runs all stages in one temporary
+sandbox per Job. Real Runner, Docker isolation and performance validation are pending.

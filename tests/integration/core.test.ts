@@ -308,6 +308,7 @@ describe("Yuzhicai environment consumption", () => {
       ["mise", "install"],
       ["mise", "run", "prepare"],
     ]));
+    expect(argv.filter(args => args.join(" ") === "mise run prepare")).toHaveLength(1);
     // 3. Every earlier credential is replaced by what the runtime phase selects ...
     expect(applied).toHaveBeenCalledTimes(1);
     expect(applied.mock.calls[0]?.[1].headers).toEqual({ "nexus.example.test": { Authorization: expect.stringMatching(/^Basic /) } });
@@ -467,11 +468,12 @@ describe("Yuzhicai environment consumption", () => {
     expect(JSON.stringify(core.sandboxes())).not.toContain("runtime-canary");
   });
 
-  it("prepares a missing head exactly once unless explicitly disabled", async () => {
+  it("builds a missing head once with two prepare passes unless disabled", async () => {
     await expect(core.create({ project: "app", ifMissing: "fail" })).rejects.toThrow();
     expect(backend.operations).toEqual([]);
     await core.create({ project: "app" });
-    expect(backend.commands.filter(c => c.argv.join(" ") === "mise run prepare")).toHaveLength(1);
+    expect(backend.commands.filter(c => c.argv.join(" ") === "mise run prepare")).toHaveLength(2);
+    expect(backend.snapshotNames).toHaveLength(1);
     expect(backend.destroyed).toEqual(["vm-1"]);
     expect(core.sandboxes()).toMatchObject([{ sandboxId: "vm-2" }]);
   });

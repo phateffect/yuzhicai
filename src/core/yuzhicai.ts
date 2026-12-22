@@ -526,7 +526,7 @@ export class Yuzhicai {
       if (!prepared) {
         const source = mode === "create"
           ? { delivery: true as const, branch: options.branch, newBranch: options.newBranch, base: options.branch ?? project.branch }
-          : { clone: false as const, ...(options.ref ? { ref: options.ref } : {}) };
+          : { refresh: true as const, ...(options.ref ? { ref: options.ref } : {}) };
         for (const command of workspaceCommands(project, source, networkSecretValues(snapshotNetwork).length > 0)) {
           await this.#executeRun(backend, sandbox, { ...command, env: snapshotEnv }, jobId, lease, logger);
         }

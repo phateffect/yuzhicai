@@ -1,0 +1,7 @@
+instance = "https://gitlab.example.com"
+namespace = "yzc-ci-01"
+runnerVersion = "18.9.0"
+historyDays = 7
+
+[projects]
+"1234" = "message-service-ci"

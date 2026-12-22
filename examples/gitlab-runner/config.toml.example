@@ -1,0 +1,29 @@
+concurrent = 2
+
+[[runners]]
+  name = "yzc-snapshot-runner"
+  url = "https://gitlab.example.com"
+  token = "<runner-auth-token>"
+  executor = "custom"
+  shell = "bash"
+  builds_dir = "/builds"
+  cache_dir = "/cache/gitlab"
+  limit = 2
+
+  [runners.custom_build_dir]
+    enabled = true
+
+  [runners.custom]
+    config_exec = "/usr/local/bin/yzc-runner"
+    config_args = ["config"]
+    config_exec_timeout = 30
+    prepare_exec = "/usr/local/bin/yzc-runner"
+    prepare_args = ["prepare"]
+    prepare_exec_timeout = 120
+    run_exec = "/usr/local/bin/yzc-runner"
+    run_args = ["run"]
+    cleanup_exec = "/usr/local/bin/yzc-runner"
+    cleanup_args = ["cleanup"]
+    cleanup_exec_timeout = 60
+    graceful_kill_timeout = 15
+    force_kill_timeout = 15

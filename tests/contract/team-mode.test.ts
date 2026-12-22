@@ -233,7 +233,10 @@ describe.skipIf(process.env.YZC_RUN_ALIYUN_CONTRACT !== "1")("real Aliyun E2B te
       expect((await builder.exec(first, { argv: ["sh", "-c", `printf "[tasks.prepare]\\nrun = \\"touch .yzc-prepare-marker\\"\\n" > "${workspace}/mise.toml"`] })).exitCode).toBe(0);
       expect((await builder.exec(first, { argv: ["mise", "--yes", "trust"], cwd: workspace })).exitCode).toBe(0);
       expect((await builder.exec(first, { argv: ["mise", "install"], cwd: workspace })).exitCode).toBe(0);
-      expect((await builder.exec(first, { argv: ["mise", "run", "prepare"], cwd: workspace })).exitCode).toBe(0);
+      for (const pass of [1, 2]) {
+        const result = await builder.exec(first, { argv: ["mise", "run", "prepare"], cwd: workspace });
+        expect(result.exitCode, `prepare pass ${pass}`).toBe(0);
+      }
       const head = await builder.snapshot(first, "team-cycle-head", "yzc-team-cycle-head");
       snapshots.push(head);
       await builder.destroy(first);
@@ -248,7 +251,10 @@ describe.skipIf(process.env.YZC_RUN_ALIYUN_CONTRACT !== "1")("real Aliyun E2B te
       expect((await builder.exec(second, { argv: ["git", "-C", workspace, "checkout", branch] })).exitCode).toBe(0);
       expect((await builder.exec(second, { argv: ["git", "-C", workspace, "reset", "--hard", `origin/${branch}`] })).exitCode).toBe(0);
       expect((await builder.exec(second, { argv: ["mise", "install"], cwd: workspace })).exitCode).toBe(0);
-      expect((await builder.exec(second, { argv: ["mise", "run", "prepare"], cwd: workspace })).exitCode).toBe(0);
+      for (const pass of [1, 2]) {
+        const result = await builder.exec(second, { argv: ["mise", "run", "prepare"], cwd: workspace });
+        expect(result.exitCode, `prepare pass ${pass}`).toBe(0);
+      }
       const head2 = await builder.snapshot(second, "team-cycle-head-2", "yzc-team-cycle-head-2");
       snapshots.push(head2);
       await builder.destroy(second);

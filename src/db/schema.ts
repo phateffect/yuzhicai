@@ -76,4 +76,23 @@ export const aliyunTemplates = sqliteTable("aliyun_templates", {
   primaryKey({ columns: [table.region, table.teamId, table.alias] }),
 ]);
 
-export const schema = { snapshots, snapshotHeads, jobs, resourceLeases, managedSandboxes, aliyunTemplates };
+export const executions = sqliteTable("runner_executions", {
+  key: text("execution_key").primaryKey(),
+  scope: text("scope").notNull(),
+  jobId: integer("job_id").notNull(),
+  projectId: integer("project_id").notNull(),
+  project: text("project").notNull(),
+  sha: text("commit_sha").notNull(),
+  snapshotId: text("snapshot_id").notNull(),
+  sandboxId: text("sandbox_id"),
+  state: text("state", { enum: ["configured", "provisioning", "ready", "running", "cleaning", "cleanup_pending", "destroyed"] }).notNull(),
+  created: integer("created_at").notNull(),
+  updated: integer("updated_at").notNull(),
+  deadline: integer("deadline_at").notNull(),
+  attempts: integer("cleanup_attempts").notNull().default(0),
+}, table => [
+  uniqueIndex("runner_job_idx").on(table.scope, table.jobId),
+  index("runner_gc_idx").on(table.scope, table.state, table.deadline),
+]);
+
+export const schema = { executions, snapshots, snapshotHeads, jobs, resourceLeases, managedSandboxes, aliyunTemplates };
