@@ -1144,7 +1144,7 @@ yzc serve   # 要求 config.toml 声明 [server] listen
 
 ### 17.3 Concurrency
 
-项目之间允许并行预热。
+项目之间允许并行预热。`prepare --all` 等待本批次所有启用项目结束，再返回结果或报告首个错误。每个项目独立发布，失败项目保留原 head。
 
 Backend 的并发上限由 `[backend].concurrency` 配置。
 
@@ -1159,6 +1159,10 @@ SQLite 事务、锁或租约负责跨进程互斥。
 ### 17.4 Recovery
 
 Job 状态持久化。
+
+恢复流程在同一 SQLite IMMEDIATE 事务中读取活跃租约、标记中断任务并筛选待清理的沙箱。前台命令执行时沙箱为 `ready`，由任务租约保护，确认销毁后才能记录任务成功。只有独立交付或构建者移交的沙箱会被标记为 `delivered`。恢复跳过这些记录，包括历史记录。
+
+临时沙箱清理和显式销毁共用按沙箱 ID 分配的销毁租约。远端调用在事务外执行。恢复只在后端已验证重连能力时尝试销毁，无法清理时记录为 `orphaned`。见 [ADR-0021](docs/adr/0021-sandbox-job-ownership.md)。
 
 进程异常退出后：
 

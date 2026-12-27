@@ -1,6 +1,6 @@
 import { YuzhicaiError, ProviderError } from "../core/errors.js";
 import { resolveSecret, type SecretEnvironment } from "../network/secrets.js";
-import { deliverySchema, projectInfoSchema, type DeliveryResult, type DeliverySelection, type ProjectInfo } from "./protocol.js";
+import { deliverySchema, deliverySelection, projectInfoSchema, type DeliveryResult, type DeliverySelection, type ProjectInfo } from "./protocol.js";
 
 export interface BuilderClientOptions {
   /** The builder's base URL: `[server].url` from a member configuration. */
@@ -67,11 +67,7 @@ export class BuilderClient {
   }
 
   async deliver(name: string, options: DeliverySelection = {}): Promise<DeliveryResult> {
-    const response = await this.#request("POST", `/projects/${encodeURIComponent(name)}/sandboxes`, {
-      ...(options.prepared ? { prepared: true } : {}),
-      ...(options.branch !== undefined ? { branch: options.branch } : {}),
-      ...(options.newBranch !== undefined ? { newBranch: options.newBranch } : {}),
-    });
+    const response = await this.#request("POST", `/projects/${encodeURIComponent(name)}/sandboxes`, deliverySelection(options));
     const body = await this.#json(response);
     if (response.status === 409) {
       const fix = body && typeof body === "object" && "fix" in body && typeof body.fix === "string"

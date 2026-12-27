@@ -68,10 +68,11 @@ export function hostsInitialization(hosts: Record<string, string[]> | undefined,
   };
 }
 
-type WorkspaceSource =
-  | { build: "clean" | "incremental" }
+export type RefreshSource =
   | { refresh: true; ref?: string }
-  | { delivery: true; branch: string | undefined; newBranch: string | undefined; base: string | undefined };
+  | { delivery: true; branch?: string; newBranch?: string };
+
+type WorkspaceSource = { build: "clean" | "incremental" } | RefreshSource;
 
 /** Always refresh origin from current configuration. Plain delivery keeps the built commit. */
 export function workspaceCommands(
@@ -86,7 +87,8 @@ export function workspaceCommands(
   } else {
     git.push({ argv: ["git", "remote", "set-url", "origin", project.repository], cwd }, { argv: fetchCommand(), cwd });
     if ("delivery" in source) {
-      const { branch, newBranch, base } = source;
+      const { branch, newBranch } = source;
+      const base = branch ?? project.branch;
       if (newBranch) {
         git.push({ argv: ["git", "checkout", "-B", newBranch, base ? `origin/${base}` : "origin/HEAD"], cwd });
       } else if (branch) {

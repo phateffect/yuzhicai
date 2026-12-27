@@ -91,6 +91,32 @@ describe("PrepareEngine", () => {
     expect(listLeases(db)).toEqual([]);
   });
 
+  it("preserves the head without taking a snapshot when Git returns a blank commit", async () => {
+    const head = await engine.prepare("app");
+    backend.execHandler = ({ argv }) => ({
+      exitCode: 0, stdout: argv.includes("rev-parse") ? " \t\n" : "", stderr: "",
+    });
+
+    await expect(engine.prepare("app")).rejects.toThrow("Missing Git commit");
+    expect(getSnapshotHead(db, "app", "aliyun")?.snapshotId).toBe(head.id);
+    expect(backend.snapshotNames).toHaveLength(1);
+    expect(listJobs(db).find((job) => job.status === "failed")?.currentStep).toBe("git rev-parse HEAD");
+    expect(backend.destroyed).toHaveLength(2);
+    expect(listLeases(db)).toEqual([]);
+  });
+
+  it("redacts the recorded step when a Git argument matches a secret", async () => {
+    config.projects.app!.branch = "real-canary";
+    backend.execHandler = ({ argv }) => ({
+      exitCode: argv.includes("clone") ? 1 : 0, stdout: "", stderr: "",
+    });
+
+    await expect(engine.prepare("app")).rejects.toThrow(/git clone/);
+    const [job] = listJobs(db);
+    expect(job?.currentStep).toContain("--branch [REDACTED]");
+    expect(JSON.stringify(job)).not.toContain("real-canary");
+  });
+
   it("records provenance metadata with preparedBy and branch", async () => {
     const descriptor = await engine.prepare("app");
     const metadata = JSON.parse(getSnapshot(db, descriptor.id)?.metadata ?? "{}") as {
@@ -246,6 +272,26 @@ describe("PrepareEngine", () => {
     backend.snapshot = async () => ({ ref: "provider:next-checkpoint" });
     await engine.prepare("app");
     expect(backend.operations).toContain("restore:provider:checkpoint");
+  });
+
+  it("does not delete an existing snapshot when the provider reuses its reference", async () => {
+    const head = await engine.prepare("app");
+    backend.snapshot = async () => ({ ref: head.snapshotRef });
+
+    await expect(engine.prepare("app")).rejects.toThrow();
+    expect(backend.deletedSnapshots).toEqual([]);
+    expect(getSnapshotHead(db, "app", "aliyun")?.snapshotId).toBe(head.id);
+    expect(getSnapshot(db, head.id)?.status).toBe("ready");
+    expect(listLeases(db)).toEqual([]);
+  });
+
+  it("cleans up a new provider snapshot if the pending row cannot be inserted", async () => {
+    db.$client.exec("CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON snapshots BEGIN SELECT RAISE(ABORT, 'failed insert'); END");
+    backend.snapshot = async () => ({ ref: "provider:unrecorded" });
+
+    await expect(engine.prepare("app")).rejects.toThrow();
+    expect(backend.deletedSnapshots).toEqual(["provider:unrecorded"]);
+    expect(getSnapshotHead(db, "app", "aliyun")).toBeUndefined();
   });
 
   it("blocks publication when the prepare lease is taken over during snapshot creation", async () => {

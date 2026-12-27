@@ -67,7 +67,7 @@ export async function startBuilderServer(options: BuilderServerOptions): Promise
 
   const registry = new BackendRegistry(config, db, options.env);
   const backend: (id: string) => Backend = options.backend ?? ((id) => registry.get(id));
-  const deliveryOptions: DeliveryOptions = {
+  const jobOptions: DeliveryOptions = {
     db, config, backend, jobsDir: options.paths.jobsDir,
     ...(options.env ? { env: options.env } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
@@ -79,14 +79,10 @@ export async function startBuilderServer(options: BuilderServerOptions): Promise
     if (snapshot && head.backendId === config.backend?.provider) lastRun[head.projectId] = Date.parse(snapshot.createdAt);
   }
 
+  const engine = new PrepareEngine({ ...jobOptions, preparedBy: "builder" });
   const scheduler = new BuildScheduler({
     projects: config.projects,
-    build: (name) => schedule(name, () => new PrepareEngine({
-      db, config, backend, jobsDir: options.paths.jobsDir,
-      ...(options.env ? { env: options.env } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-      preparedBy: "builder",
-    }).prepare(name)),
+    build: (name) => schedule(name, () => engine.prepare(name)),
     ...(options.tickMs ? { tickMs: options.tickMs } : {}),
     lastRun,
     ...(options.onError ? { onError: options.onError } : {}),
@@ -94,9 +90,9 @@ export async function startBuilderServer(options: BuilderServerOptions): Promise
   const http = await startBuilderHttp({
     token,
     listen: options.listen ?? config.server!.listen!,
-    inspect: (name) => projectInfo(deliveryOptions, name),
+    inspect: (name) => projectInfo(jobOptions, name),
     deliver: (name, request, signal) => schedule(name, () => deliverSandbox({
-      ...deliveryOptions, signal,
+      ...jobOptions, signal,
       project: name, ...request,
     })),
     ...(options.signal ? { signal: options.signal } : {}),

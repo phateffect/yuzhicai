@@ -1,4 +1,4 @@
-import type { DeliverySelection } from "./protocol.js";
+import { deliverySelectionSchema, type DeliverySelection } from "./protocol.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { InvalidRequestError, NoHeadError, UnknownProjectError, type DeliveryResult, type ProjectInfo } from "./delivery.js";
@@ -62,27 +62,15 @@ export async function startBuilderHttp(options: BuilderHttpOptions): Promise<Bui
     } catch (error) {
       return reply(response, error instanceof PayloadTooLargeError ? 413 : 400, { error: safeMessage(error) });
     }
-    if (body === null || typeof body !== "object" || Array.isArray(body)) {
-      return reply(response, 400, { error: "Expected a JSON object" });
-    }
-    const entries = Object.entries(body as Record<string, unknown>);
-    const unknown = entries.filter(([key]) => key !== "branch" && key !== "newBranch" && key !== "prepared");
-    if (unknown.length) return reply(response, 400, { error: `Unknown request fields: ${unknown.map(([key]) => key).join(", ")}` });
-    const { branch, newBranch, prepared } = body as Record<string, unknown>;
-    if (prepared !== undefined && typeof prepared !== "boolean") return reply(response, 400, { error: "prepared must be a boolean" });
-    if (branch !== undefined && typeof branch !== "string") return reply(response, 400, { error: "branch must be a string" });
-    if (newBranch !== undefined && typeof newBranch !== "string") return reply(response, 400, { error: "newBranch must be a string" });
+    const selection = deliverySelectionSchema.safeParse(body);
+    if (!selection.success) return reply(response, 400, { error: "Invalid sandbox delivery request" });
 
     if (response.destroyed) return;
     const disconnected = new AbortController();
     response.once("close", () => { if (!response.writableFinished) disconnected.abort(); });
     const signal = options.signal ? AbortSignal.any([options.signal, disconnected.signal]) : disconnected.signal;
     try {
-      const result = await options.deliver(name, {
-        ...(prepared ? { prepared } : {}),
-        ...(branch !== undefined ? { branch } : {}),
-        ...(newBranch !== undefined ? { newBranch } : {}),
-      }, signal);
+      const result = await options.deliver(name, selection.data, signal);
       return reply(response, 200, result);
     } catch (error) {
       if (error instanceof UnknownProjectError) return reply(response, 404, { error: safeMessage(error) });

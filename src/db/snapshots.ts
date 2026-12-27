@@ -15,6 +15,10 @@ export function getSnapshot(db: AppDatabase, id: string): Snapshot | undefined {
   return db.select().from(snapshots).where(eq(snapshots.id, id)).get();
 }
 
+export function hasProviderSnapshotRef(db: AppDatabase, ref: string): boolean {
+  return Boolean(db.select({ id: snapshots.id }).from(snapshots).where(eq(snapshots.providerSnapshotRef, ref)).get());
+}
+
 export function listSnapshots(db: AppDatabase, projectId: string, backendId?: string): Snapshot[] {
   const conditions = backendId ? and(eq(snapshots.projectId, projectId), eq(snapshots.backendId, backendId)) : eq(snapshots.projectId, projectId);
   return db.select().from(snapshots).where(conditions).orderBy(desc(snapshots.createdAt), desc(snapshots.id)).all();

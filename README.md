@@ -272,7 +272,9 @@ node dist/cli/main.js prepare app
 node dist/cli/main.js prepare --all --concurrency 2
 ```
 
-Only a complete prepare publishes a snapshot. Prepare gives new Aliyun provider snapshots a project-qualified display name, `<project>-<snapshot-id>` such as `kt-mixer-0d4f1f93-864e-428d-935d-b1f22f5b03ab`. The project prefix is normalized to lowercase letters, digits and hyphens, and the full name is capped at 63 characters.
+`prepare --all` waits for every enabled project to finish before reporting the first failure. Each project publishes independently. A failed prepare leaves that project's previous head in place.
+
+Prepare gives new Aliyun provider snapshots a project-qualified display name, `<project>-<snapshot-id>` such as `kt-mixer-0d4f1f93-864e-428d-935d-b1f22f5b03ab`. The project prefix is normalized to lowercase letters, digits and hyphens, and the full name is capped at 63 characters.
 
 Builds:
 
@@ -386,6 +388,7 @@ The team-mode prerequisite contracts additionally use `YZC_E2B_MEMBER_API_KEY` w
 - A delivered sandbox never keeps the credentials of its preparation: they are cleared and replaced with the runtime phase before delivery.
 - yuzhicai never handles the local engine's registry password. Template registry authentication is resolved before API access and excluded from fingerprints and tags.
 - SQLite transactions and renewable leases coordinate independent CLI processes. Publication verifies the prepare lease inside the transaction.
+- Foreground runs retain ownership until cleanup. Recovery skips active jobs and transferred sandboxes. It can reclaim interrupted runs when the backend supports reconnection. See [ADR-0021](docs/adr/0021-sandbox-job-ownership.md).
 - GC claims snapshots in SQLite after rechecking heads, pins, live leases and delivered sandboxes. A claimed snapshot is unavailable for pinning or restore, and a later GC can retry failed deletion.
 - Prepare, resolve and run reuse the latest ready, unexpired head per project and backend; provenance metadata is informational only ([ADR-0016](docs/adr/0016-drop-snapshot-source-fingerprint.md)). The builder itself falls back to a clean prepare when its stored `templateIdentity` no longer matches the configured template or image.
 - Authorizations enter a project only by explicit attachment to one of its phases ([ADR-0017](docs/adr/0017-always-trusted-projects.md)); the legacy `trusted` key is ignored. A run-time `--network` override replaces host rules only.

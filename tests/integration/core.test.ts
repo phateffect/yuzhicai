@@ -6,6 +6,7 @@ import { ConfigStore } from "../../src/config/store.js";
 import { parseConfig, type Authorization, type Config, type ProjectSpec } from "../../src/config/schema.js";
 import { createDatabase, type AppDatabase } from "../../src/db/database.js";
 import { createJob, getJob, listJobs } from "../../src/db/jobs.js";
+import { acquireLease, createLease, listLeases, releaseLease } from "../../src/db/leases.js";
 import { insertSnapshot, publishSnapshot } from "../../src/db/snapshots.js";
 import { listManagedSandboxes, registerManagedSandbox } from "../../src/db/sandboxes.js";
 import { Yuzhicai, type YuzhicaiOptions } from "../../src/core/yuzhicai.js";
@@ -225,6 +226,16 @@ describe("Yuzhicai concurrency", () => {
     await core.prepareAll();
     expect(maximum).toBe(1);
   });
+
+  it("waits for the remaining projects before reporting a batch failure", async () => {
+    vi.spyOn(backend, "create").mockRejectedValueOnce(new Error("first project failed"));
+    await expect(core.prepareAll({ concurrency: 1 })).rejects.toThrow("first project failed");
+    const jobsAtReturn = listJobs(db);
+    // Let any outstanding work finish before closing the test database.
+    await vi.waitFor(() => expect(backend.destroyed).toHaveLength(1));
+    expect(jobsAtReturn.find(job => job.projectId === "second")?.status).toBe("succeeded");
+    expect(listLeases(db)).toEqual([]);
+  });
 });
 
 describe("Yuzhicai environment consumption", () => {
@@ -271,6 +282,107 @@ describe("Yuzhicai environment consumption", () => {
     expect(result.exitCode).toBe(23);
     expect(result.descriptor).toMatchObject({ sandboxId: "vm-1", backend: "aliyun", commit: "a82f9c1" });
     expect(backend.commands.at(-1)).toMatchObject({ argv: ["mise", "exec", "--", "exit", "23"], cwd: "/workspace/app" });
+    expect(backend.destroyed).toEqual(["vm-1"]);
+  });
+
+  it("keeps foreground sandboxes recoverable and protects them with the active lease", async () => {
+    seedSnapshot();
+    backend.execHandler = async ({ argv }) => {
+      if (argv.includes("true")) {
+        expect(listManagedSandboxes(db)[0]?.status).toBe("ready");
+        expect((await core.recover()).destroyedSandboxes).toEqual([]);
+      }
+      return { exitCode: 0, stdout: argv.includes("rev-parse") ? "commit" : "", stderr: "" };
+    };
+    await core.run({ project: "app", command: ["true"] });
+    expect(backend.destroyed).toEqual(["vm-1"]);
+    expect(listLeases(db)).toEqual([]);
+  });
+
+  it("never stores foreground arguments in step names or job logs", async () => {
+    seedSnapshot();
+    const argument = "argument-canary";
+    backend.execHandler = ({ argv }) => {
+      if (argv.includes(argument)) throw new Error("failed to start");
+      return { exitCode: 0, stdout: "commit", stderr: "" };
+    };
+    await expect(core.run({ project: "app", command: ["tool", argument] })).rejects.toThrow("failed to start");
+    const [job] = listJobs(db);
+    expect(job?.currentStep).not.toContain(argument);
+    expect(await readFile(join(directory, "jobs", `${job!.id}.log`), "utf8")).not.toContain(argument);
+  });
+
+  it("does not run the command without a Git commit", async () => {
+    seedSnapshot();
+    backend.execHandler = () => ({ exitCode: 0, stdout: "  ", stderr: "" });
+    await expect(core.run({ project: "app", command: ["true"] })).rejects.toThrow(/commit/);
+    expect(backend.commands.some(({ argv }) => argv.includes("true"))).toBe(false);
+    expect(backend.destroyed).toEqual(["vm-1"]);
+  });
+
+  it("does not transfer ownership if cancelled while reading the final commit", async () => {
+    seedSnapshot();
+    const controller = new AbortController();
+    core = new Yuzhicai({ db, config, store, backend: () => backend, jobsDir: directory, signal: controller.signal });
+    backend.execHandler = ({ argv }) => {
+      if (argv.includes("rev-parse")) controller.abort();
+      return { exitCode: 0, stdout: "commit", stderr: "" };
+    };
+    await expect(core.create({ project: "app" })).rejects.toMatchObject({ exitCode: 130 });
+    expect(core.sandboxes()).toEqual([]);
+    expect(listJobs(db)[0]?.status).toBe("failed");
+    expect(backend.destroyed).toEqual(["vm-1"]);
+    expect(listLeases(db)).toEqual([]);
+  });
+
+  it("rejects a lost lease before handing over a detached sandbox", async () => {
+    seedSnapshot();
+    backend.execHandler = ({ argv }) => {
+      if (argv.includes("rev-parse")) releaseLease(db, listLeases(db)[0]!);
+      return { exitCode: 0, stdout: "commit", stderr: "" };
+    };
+    await expect(core.detach({ project: "app" })).rejects.toThrow(/lease lost/);
+    expect(core.sandboxes()).toEqual([]);
+    expect(backend.destroyed).toEqual(["vm-1"]);
+  });
+
+  it("does not repeat cleanup after recovery took over during initialization", async () => {
+    seedSnapshot();
+    backend.execHandler = async ({ argv }) => {
+      if (argv.includes("rev-parse")) {
+        releaseLease(db, listLeases(db)[0]!);
+        await core.recover();
+      }
+      return { exitCode: 0, stdout: "commit", stderr: "" };
+    };
+    await expect(core.run({ project: "app", command: ["true"] })).rejects.toThrow(/lease lost/);
+    expect(backend.destroyed).toEqual(["vm-1"]);
+    expect(listManagedSandboxes(db)[0]?.status).toBe("destroyed");
+    expect(listJobs(db)[0]?.status).toBe("interrupted");
+  });
+
+  it("records cleanup failure once even when the foreground command succeeded", async () => {
+    seedSnapshot();
+    const destroy = vi.spyOn(backend, "destroy").mockRejectedValue(new Error("busy"));
+    await expect(core.run({ project: "app", command: ["true"] })).rejects.toThrow(/cleanup failed/);
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(listManagedSandboxes(db)[0]?.status).toBe("orphaned");
+    expect(listJobs(db)[0]).toMatchObject({ status: "failed", result: null });
+    expect(listLeases(db)).toEqual([]);
+  });
+
+  it("does not report success while another process owns foreground cleanup", async () => {
+    seedSnapshot();
+    const other = createLease("destroy", "vm-1", "other");
+    backend.execHandler = ({ argv }) => {
+      if (argv.includes("true")) expect(acquireLease(db, other)).toBe(true);
+      return { exitCode: 0, stdout: "commit", stderr: "" };
+    };
+    await expect(core.run({ project: "app", command: ["true"] })).rejects.toThrow(/cleanup/);
+    expect(listJobs(db)[0]?.status).toBe("failed");
+    expect(backend.destroyed).toEqual([]);
+    releaseLease(db, other);
+    await core.recover();
     expect(backend.destroyed).toEqual(["vm-1"]);
   });
 

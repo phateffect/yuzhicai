@@ -31,6 +31,13 @@ describe("BuilderClient", () => {
     await expect(client.deliver("app")).rejects.toThrow(/No ready snapshot/);
   });
 
+  it("checks branch selection before contacting the builder", async () => {
+    const fetchFn = vi.fn();
+    const client = new BuilderClient({ ...options, fetchFn });
+    await expect(client.deliver("app", { prepared: true, branch: "main" })).rejects.toThrow(/cannot change branches/);
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
   it("maps auth failures and unknown projects", async () => {
     const fetchFn = vi.fn()
       .mockResolvedValueOnce(jsonResponse(401, { error: "Missing or invalid bearer token" }))

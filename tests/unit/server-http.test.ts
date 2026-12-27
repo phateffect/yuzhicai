@@ -105,6 +105,18 @@ describe("startBuilderHttp", () => {
     expect((await post(JSON.stringify({ branch: "a".repeat(70_000) }))).status).toBe(413);
   });
 
+  it("rejects conflicting or invalid branch selections before queuing a delivery", async () => {
+    const deliver = vi.fn();
+    const instance = await start({ deliver });
+    for (const body of [{ prepared: true, branch: "main" }, { newBranch: "a..b" }, { branch: "-option" }]) {
+      const response = await fetch(`http://127.0.0.1:${instance.port}/projects/app/sandboxes`, {
+        method: "POST", headers: auth, body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(400);
+    }
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it("404s unknown routes and 405s wrong methods", async () => {
     const instance = await start();
     const base = `http://127.0.0.1:${instance.port}`;

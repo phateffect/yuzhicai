@@ -2,16 +2,14 @@ import { closeSync, openSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import { parse, stringify } from "smol-toml";
 import { configurationFiles } from "./paths.js";
-import {
-  authorizationsFileSchema, configFileSchema, parseConfigSources, runtimeFileSchema,
-  type Config, type ConfigSources,
-} from "./schema.js";
+import { parseConfig, parseConfigSources, type Config, type ConfigSources } from "./schema.js";
 
 /** Split the validated configuration into the three documents that store it. */
-export function configSources(config: Config): Required<ConfigSources> {
+export function configSources(config: Config): ConfigSources {
   return {
     config: { backend: config.backend, server: config.server, defaults: config.defaults, "network-profiles": config["network-profiles"] },
     authorizations: { authorizations: config.authorizations },
@@ -56,31 +54,6 @@ export class ConfigStore {
   }
 
   async load(): Promise<Config> {
-    return (await this.#read()).config;
-  }
-
-  update(mutator: (config: Config) => void | Promise<void>): Promise<Config> {
-    const operation = this.#queue.then(() => withConfigWriteLock(dirname(this.configFile), async () => {
-      const { config: current, sources } = await this.#read();
-      const draft = structuredClone(current);
-      await mutator(draft);
-      const config = parseConfigSources(configSources(draft));
-      const updated = configSources(config);
-      for (const [file, schema, source, value] of [
-        [this.configFile, configFileSchema, sources.config, updated.config],
-        [this.authorizationsFile, authorizationsFileSchema, sources.authorizations, updated.authorizations],
-        [this.runtimeFile, runtimeFileSchema, sources.runtime, updated.runtime],
-      ] as const) {
-        // Write only a document whose content changed; an absent file stays absent when it has nothing to declare.
-        if (stringify(schema.parse(value)) !== stringify(schema.parse(source))) await this.#write(file, stringify(value));
-      }
-      return config;
-    }));
-    this.#queue = operation.then(() => undefined, () => undefined);
-    return operation;
-  }
-
-  async #read(): Promise<{ config: Config; sources: Required<ConfigSources> }> {
     const source = async (file: string): Promise<unknown> => {
       try {
         return parse(await readFile(file, "utf8"), { unsafeKeyBehaviour: "throw" });
@@ -89,12 +62,33 @@ export class ConfigStore {
         throw error;
       }
     };
-    const sources = {
+    return parseConfigSources({
       config: await source(this.configFile),
       authorizations: await source(this.authorizationsFile),
       runtime: await source(this.runtimeFile),
-    };
-    return { config: parseConfigSources(sources), sources };
+    });
+  }
+
+  update(mutator: (config: Config) => void | Promise<void>): Promise<Config> {
+    const operation = this.#queue.then(() => withConfigWriteLock(dirname(this.configFile), async () => {
+      const current = await this.load();
+      const draft = structuredClone(current);
+      await mutator(draft);
+      const config = parseConfig(draft);
+      // Compare normalized documents so implicit defaults never cause unrelated rewrites.
+      const previous = configSources(current);
+      const updated = configSources(config);
+      for (const [file, key] of [
+        [this.configFile, "config"],
+        [this.authorizationsFile, "authorizations"],
+        [this.runtimeFile, "runtime"],
+      ] as const) {
+        if (!isDeepStrictEqual(previous[key], updated[key])) await this.#write(file, stringify(updated[key]));
+      }
+      return config;
+    }));
+    this.#queue = operation.then(() => undefined, () => undefined);
+    return operation;
   }
 
   async #write(file: string, contents: string): Promise<void> {

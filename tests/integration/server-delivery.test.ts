@@ -60,8 +60,10 @@ describe("deliverSandbox", () => {
   it("delivers a prepared head without build secrets or repeated preparation", async () => {
     await prepareHead();
     backend.commands.length = 0;
+    config.authorizations.git!.env = { BUILD_ACCESS: "enabled" };
     await deliverSandbox({ ...deliveryOptions(), env: {}, project: "app", prepared: true });
     expect(backend.commands.map(c => c.argv)).toEqual([["git", "rev-parse", "HEAD"]]);
+    expect(backend.commands[0]?.env).not.toHaveProperty("BUILD_ACCESS");
     expect(backend.appliedNetworks.at(-1)?.headers).toEqual({});
   });
 
@@ -169,6 +171,17 @@ describe("deliverSandbox", () => {
     const runJob = listJobs(db).find(({ type }) => type === "run");
     expect(runJob).toMatchObject({ status: "failed" });
     expect(listManagedSandboxes(db).find(({ jobId }) => jobId === runJob?.id)?.status).toBe("destroyed");
+  });
+
+  it("retains the redacted cleanup failure when the builder cannot destroy a failed delivery", async () => {
+    await prepareHead();
+    backend.applyNetwork = async () => { throw new Error("credential removal failed"); };
+    backend.destroy = async () => { throw new Error("cannot delete real-canary"); };
+    await expect(deliverSandbox({ ...deliveryOptions(), project: "app" })).rejects.toThrow("credential removal failed");
+    const job = listJobs(db).find(({ type }) => type === "run")!;
+    expect(job.error).toContain("cannot delete [REDACTED]");
+    expect(job.error).not.toContain("real-canary");
+    expect(listManagedSandboxes(db).find(({ jobId }) => jobId === job.id)?.status).toBe("orphaned");
   });
 });
 

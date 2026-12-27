@@ -188,6 +188,14 @@ it("cleans up a delivered sandbox even when connection fails", async () => {
   expect(backend.destroyed).toEqual(["vm-delivered"]);
 });
 
+it("refuses a connection to an unexpected sandbox before applying member credentials", async () => {
+  const core = memberCore({ connect: async () => ({ id: "unexpected" }) });
+  await expect(core.create({ project: "app" })).rejects.toThrow(/unexpected sandbox/i);
+  expect(backend.appliedNetworks).toEqual([]);
+  expect(backend.destroyed).toEqual(["vm-delivered"]);
+  expect(core.sandboxes()).toEqual([]);
+});
+
 it("uses the delivered workspace for shell setup", async () => {
   config.projects.app!.workspace = "/other";
   await memberCore().run({ project: "app", command: ["true"] });

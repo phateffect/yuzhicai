@@ -15,6 +15,13 @@ export interface BackendCapabilities {
   snapshotExternalAccess: boolean | null;
 }
 
+export function supportsDetachedSandbox(capabilities: BackendCapabilities): boolean {
+  return capabilities.detachedSandbox === true
+    && capabilities.sandboxLifetimeIndependentOfClient === true
+    && capabilities.sandboxReconnection === true
+    && capabilities.nativeHttpEgressHeaderReplacement === true;
+}
+
 export interface SandboxOptions {
   /** Header values are resolved on the host and are only for provider egress. */
   network: ResolvedNetworkProfile;

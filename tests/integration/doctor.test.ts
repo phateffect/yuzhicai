@@ -57,6 +57,15 @@ describe("Node.js minimum version", () => {
 });
 
 describe("runDoctor roles", () => {
+  it.each(["sandboxReconnection", "nativeHttpEgressHeaderReplacement"] as const)(
+    "warns about independent delivery if %s is unavailable", async capability => {
+      const capabilities = backend.capabilities();
+      backend.capabilities = () => ({ ...capabilities, [capability]: false });
+      const checks = await runDoctor({ config: builderConfig(), db, backend: () => backend });
+      expect(checks.find(check => check.name === "backend.detached-sandbox")?.status).toBe("warn");
+    },
+  );
+
   it("warns when a builder build interval exceeds the snapshot lifetime", async () => {
     const checks = await runDoctor({ config: builderConfig("14d"), db, backend: () => backend });
     const schedule = checks.find(({ name }) => name === "builder.schedule");

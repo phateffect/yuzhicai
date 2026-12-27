@@ -1,30 +1,25 @@
-import { randomUUID } from "node:crypto";
 import PQueue from "p-queue";
 import type { BuiltTemplate } from "../backends/e2b/template.js";
-import type { Backend, Command, SandboxRef } from "../backends/types.js";
+import { supportsDetachedSandbox, type Backend } from "../backends/types.js";
 import { BackendRegistry } from "../backends/registry.js";
 import {
-  aliyunTemplateAlias, aliyunTemplateSpec, backendTemplateRef, phaseNetworkProfile, serverRole,
+  aliyunTemplateAlias, aliyunTemplateSpec, phaseNetworkProfile, serverRole,
   type BackendSpec, type Config, type ProjectSpec,
 } from "../config/schema.js";
 import type { ConfigStore } from "../config/store.js";
 import type { AppDatabase } from "../db/database.js";
-import { createJob, updateJob } from "../db/jobs.js";
-import { acquireLease, createLease, hasActiveLease, keepLeaseAlive, releaseLease, renewLease, type LeaseInput } from "../db/leases.js";
-import { acquireSnapshotRestore } from "../db/snapshots.js";
-import { getManagedSandbox, listManagedSandboxes, registerManagedSandbox, updateManagedSandbox } from "../db/sandboxes.js";
-import { JobLogger } from "../jobs/logger.js";
-import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.js";
+import { listManagedSandboxes, updateManagedSandbox } from "../db/sandboxes.js";
+import { withDestroyLease } from "../jobs/cleanup.js";
+import { runSandboxJob, type SandboxSource } from "../jobs/sandbox.js";
 import { buildImage, imageBuildPlan, type ImageBuildOptions, type ImageBuildPlan, type ImageBuildResult } from "../images/base.js";
-import { resolveSecret, safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
+import { resolveSecret, type SecretEnvironment } from "../network/secrets.js";
 import { PrepareEngine, type PrepareOptions } from "../prepare/engine.js";
-import { workspaceCommands } from "../prepare/commands.js";
-import { phaseEnvironment, shellInitialization } from "../prepare/environment.js";
+import { planRestore, resolvePhase, shellInitialization } from "../prepare/environment.js";
 import { SnapshotService, type GCOptions, type GCResult } from "../snapshots/service.js";
-import { refArgument } from "../server/delivery.js";
+import { deliverySelection } from "../server/protocol.js";
 import { BuilderClient } from "../server/client.js";
 import type { SandboxDescriptor, SnapshotDescriptor } from "./descriptors.js";
-import { ProviderError, UnsupportedCapabilityError, YuzhicaiError } from "./errors.js";
+import { UnsupportedCapabilityError, YuzhicaiError } from "./errors.js";
 import { recoverResources, type RecoveryResult } from "./recovery.js";
 
 export interface YuzhicaiOptions {
@@ -48,8 +43,6 @@ export interface LaunchOptions {
   network?: string;
   ifMissing?: "prepare" | "fail";
 }
-
-type LaunchMode = "run" | "detach" | "create";
 
 export interface BuildOptions {
   /** Build only the image declared in [backend.image]. */
@@ -78,23 +71,9 @@ export interface RunResult {
   exitCode: number;
 }
 
-interface PreparedEnvironment {
-  backend: Backend;
-  sandbox: SandboxRef;
-  descriptor: SandboxDescriptor;
-  jobId: string;
-  managedId: string;
-  lease: LeaseInput;
-  releaseRestore: () => void;
-  logger: JobLogger;
-  secretValues: string[];
-  /** The environment of the delivered sandbox: the runtime phase. */
-  env: Record<string, string>;
-}
-
 export class Yuzhicai {
   readonly #backendFactory: (id: string) => Backend;
-  readonly #queues = new Map<string, PQueue>();
+  #prepareQueue?: PQueue;
 
   constructor(private readonly options: YuzhicaiOptions) {
     // One registry keeps provider handles attached across calls, and reads the configuration that updates replace.
@@ -166,9 +145,8 @@ export class Yuzhicai {
         push,
         ...(this.options.signal ? { signal: this.options.signal } : {}),
       };
-      result.image = this.options.imageBuilder
-        ? await this.options.imageBuilder(imageBuildPlan(spec), buildOptions)
-        : await buildImage(imageBuildPlan(spec), buildOptions);
+      const builder = this.options.imageBuilder ?? buildImage;
+      result.image = await builder(imageBuildPlan(spec), buildOptions);
     }
     if (template && buildsTemplates) {
       if (!backend.buildTemplate) throw new UnsupportedCapabilityError("This backend does not build templates.");
@@ -185,8 +163,8 @@ export class Yuzhicai {
     this.#assertSnapshotOwner();
     const project = this.#project(projectId);
     if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${projectId}`, 2, "Enable the project in runtime.toml.");
-    const queue = this.#queue(this.#backendSpec());
-    const result = await queue.add(() => new PrepareEngine({
+    const queue = this.#prepareQueue ??= new PQueue({ concurrency: this.#backendSpec().concurrency });
+    return queue.add(() => new PrepareEngine({
       db: this.options.db,
       config: this.options.config,
       backend: this.#backendFactory,
@@ -194,20 +172,17 @@ export class Yuzhicai {
       ...(this.options.env ? { env: this.options.env } : {}),
       ...(this.options.signal ? { signal: this.options.signal } : {}),
     }).prepare(projectId, options));
-    if (!result) throw new Error("Prepare queue completed without a result");
-    return result;
   }
 
   async prepareAll(options: PrepareOptions & { concurrency?: number } = {}): Promise<SnapshotDescriptor[]> {
     this.#assertSnapshotOwner();
-    const queue = new PQueue({ concurrency: options.concurrency ?? this.options.config.defaults.concurrency });
-    const tasks: Array<Promise<SnapshotDescriptor | undefined>> = [];
-    for (const [projectId, project] of Object.entries(this.options.config.projects)) {
-      if (!project.enabled) continue;
-      tasks.push(queue.add(() => this.prepare(projectId, { ...(options.clean === undefined ? {} : { clean: options.clean }) })));
-    }
-    const results = await Promise.all(tasks);
-    return results.filter((result): result is SnapshotDescriptor => Boolean(result));
+    const { concurrency = this.config.defaults.concurrency, ...prepareOptions } = options;
+    const queue = new PQueue({ concurrency });
+    const tasks = Object.entries(this.config.projects)
+      .filter(([, project]) => project.enabled)
+      .map(([id]) => () => this.prepare(id, prepareOptions));
+    // addAll rejects on the first failure. The CLI closes the database when we return.
+    return queue.addAll(tasks).finally(() => queue.onIdle());
   }
 
   /** Standalone: the local head. Member: the builder's head metadata over HTTP. */
@@ -259,82 +234,111 @@ export class Yuzhicai {
     return this.#snapshots().gc(options);
   }
 
-  async run(options: RunOptions): Promise<RunResult> {
-    if (options.command.length === 0) throw new YuzhicaiError("A foreground command is required", 2, "Append -- <command> [args...], or use --detach on a supported backend.");
-    this.#project(options.project);
-    const backend = this.#backend();
-    if (options.pty && backend.capabilities().pty !== true) {
-      throw new UnsupportedCapabilityError("The selected backend does not support PTY execution", "Pass --no-pty to run without a pseudo-terminal.");
+  run(options: RunOptions): Promise<RunResult> {
+    return this.#launch("run", options);
+  }
+
+  create(options: Omit<LaunchOptions, "ref">): Promise<SandboxDescriptor> {
+    return this.#launch("create", options);
+  }
+
+  detach(options: LaunchOptions): Promise<SandboxDescriptor> {
+    return this.#launch("detach", options);
+  }
+
+  #launch(mode: "run", options: RunOptions): Promise<RunResult>;
+  #launch(mode: "create" | "detach", options: LaunchOptions): Promise<SandboxDescriptor>;
+  async #launch(...[mode, options]: ["run", RunOptions] | ["create" | "detach", LaunchOptions]) {
+    const { config, db, env, jobsDir, signal } = this.options;
+    const { project: projectId, branch, newBranch } = options;
+    const project = this.#project(projectId);
+    if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${projectId}`, 2, "Enable the project in runtime.toml.");
+    const spec = this.#backendSpec();
+    const backend = this.#backendFactory(spec.provider);
+    const capabilities = backend.capabilities();
+    const member = serverRole(config) === "member";
+    const hasBranch = branch !== undefined || newBranch !== undefined;
+    if (!member && mode !== "create" && hasBranch) {
+      throw new YuzhicaiError("--branch and --new-branch require member mode", 2, "Use --ref for standalone runs.");
     }
-    const environment = await this.#initialize(options);
-    const { descriptor, jobId, lease } = environment;
-    try {
-      const result = await this.#executeCommand(environment.backend, environment.sandbox, {
-        argv: ["mise", "exec", "--", ...options.command],
-        cwd: descriptor.workspace,
-        env: environment.env,
+    const selection = deliverySelection({ branch, newBranch, prepared: mode === "create" && !hasBranch ? true : undefined });
+    if (mode === "run") {
+      if (!options.command.length) throw new YuzhicaiError("A foreground command is required", 2, "Append -- <command> [args...], or use --detach on a supported backend.");
+      if (options.pty && !capabilities.pty) {
+        throw new UnsupportedCapabilityError("The selected backend does not support PTY execution", "Pass --no-pty to run without a pseudo-terminal.");
+      }
+    } else if (!supportsDetachedSandbox(capabilities)) {
+      throw new UnsupportedCapabilityError(
+        `Backend ${spec.provider} does not support detached sandboxes with external access and persistent network authentication`,
+        "Use yzc run <project> --no-pty -- <command> for foreground execution.",
+      );
+    }
+    if (member && options.ref) {
+      throw new UnsupportedCapabilityError("Member mode delivers branch heads; --ref is unavailable",
+        "Use --branch for a branch the builder fetches, or a standalone configuration for arbitrary refs.");
+    }
+    if (member && !capabilities.sandboxReconnection) {
+      throw new UnsupportedCapabilityError("Member mode needs verified sandbox reconnection (connect to a builder-delivered sandbox)",
+        "Run the team-mode prerequisite contracts; the capability fails closed until then.");
+    }
+
+    // Validate both local policies before resolving secrets or preparing a missing snapshot.
+    const snapshotPolicy = member ? undefined : phaseNetworkProfile(config, projectId, "snapshot");
+    const runtimePolicy = phaseNetworkProfile(config, projectId, "runtime", options.network);
+    const runtime = resolvePhase(config, project, "runtime", runtimePolicy, env);
+    const secrets = [...runtime.secrets];
+    let source: SandboxSource;
+    if (snapshotPolicy) {
+      const plan = planRestore(config, project, snapshotPolicy,
+        selection.prepared ? "prepared" : mode === "create"
+          ? { delivery: true, ...selection }
+          : { refresh: true, ...(options.ref ? { ref: options.ref } : {}) }, env);
+      secrets.push(...plan.secrets);
+      const snapshot = await this.#localSnapshot(options);
+      source = {
+        snapshotId: snapshot.id, snapshotRef: snapshot.snapshotRef, workspace: project.workspace!,
+        restore: { network: plan.network, env: selection.prepared ? runtime.env : plan.env },
+        refresh: plan.refresh,
+      };
+    } else {
+      const client = this.#memberClient(spec);
+      source = { request: () => client.deliver(projectId, selection) };
+    }
+
+    return runSandboxJob({
+      db, backend, spec, projectId, jobsDir, signal, secrets, source,
+      mode: mode === "run" ? "foreground" : "detached",
+    }, async ({ execution, sandbox, markReady, workspace, snapshotRef }) => {
+      await execution.step("apply runtime authorizations");
+      await backend.applyNetwork(sandbox, runtime.network, signal);
+      await execution.checked(sandbox, shellInitialization({ ...project, workspace }, runtime.env));
+      const commit = await execution.commit(sandbox, workspace, runtime.env);
+      const descriptor: SandboxDescriptor = {
+        project: projectId, backend: spec.provider, driver: "e2b",
+        sandboxId: sandbox.id, snapshotRef, workspace, commit, expiresAt: null,
+      };
+      if (mode !== "run") return descriptor;
+
+      // A foreground sandbox never transfers ownership and stays eligible for crash recovery.
+      markReady();
+      const { exitCode } = await execution.exec(sandbox, {
+        label: "run user command", argv: ["mise", "exec", "--", ...options.command],
+        cwd: workspace, env: runtime.env,
         ...(options.stdin ? { stdin: options.stdin } : {}),
         ...(options.stdout ? { stdout: options.stdout } : {}),
         ...(options.stderr ? { stderr: options.stderr } : {}),
         ...(options.pty ? { pty: true } : {}),
-        ...(this.options.signal ? { signal: this.options.signal } : {}),
-      }, jobId, lease, environment.logger);
-      updateJob(this.options.db, jobId, {
-        status: "succeeded", currentStep: "completed", finishedAt: new Date().toISOString(),
-        result: JSON.stringify({ descriptor, exitCode: result.exitCode }),
       });
-      return { descriptor, exitCode: result.exitCode };
-    } catch (error) {
-      const message = safeErrorMessage(error, environment.secretValues);
-      updateJob(this.options.db, jobId, { status: "failed", finishedAt: new Date().toISOString(), error: message });
-      if (error instanceof YuzhicaiError) throw new YuzhicaiError(message, error.exitCode, error.fix);
-      throw new ProviderError(message);
-    } finally {
-      try {
-        await environment.backend.destroy(environment.sandbox);
-        updateManagedSandbox(this.options.db, environment.managedId, { status: "destroyed" });
-      } catch (error) {
-        updateManagedSandbox(this.options.db, environment.managedId, { status: "orphaned" });
-        updateJob(this.options.db, jobId, {
-          status: "failed", finishedAt: new Date().toISOString(), error: safeErrorMessage(error, environment.secretValues),
-        });
-        throw new ProviderError(safeErrorMessage(error, environment.secretValues), "The command finished but sandbox cleanup failed; inspect the provider resource.");
-      } finally {
-        environment.releaseRestore();
-      }
-    }
+      return { descriptor, exitCode };
+    });
   }
 
-  create(options: Omit<LaunchOptions, "ref">): Promise<SandboxDescriptor> {
-    if (options.branch !== undefined) refArgument(options.branch, "branch");
-    if (options.newBranch !== undefined) refArgument(options.newBranch, "newBranch");
-    return this.#deliver(options, "create");
-  }
-
-  detach(options: LaunchOptions): Promise<SandboxDescriptor> {
-    return this.#deliver(options, "detach");
-  }
-
-  async #deliver(options: LaunchOptions, mode: "create" | "detach"): Promise<SandboxDescriptor> {
-    this.#project(options.project);
-    const provider = this.#backendSpec().provider;
-    const capabilities = this.#backend().capabilities();
-    const supported = capabilities.detachedSandbox === true
-      && capabilities.sandboxLifetimeIndependentOfClient === true
-      && capabilities.sandboxReconnection === true
-      && capabilities.nativeHttpEgressHeaderReplacement === true;
-    if (!supported) {
-      throw new UnsupportedCapabilityError(
-        `Backend ${provider} does not support detached sandboxes with external access and persistent network authentication`,
-        "Use yzc run <project> --no-pty -- <command> for foreground execution.",
-      );
-    }
-    const environment = await this.#initialize(options, mode);
+  async #localSnapshot(options: LaunchOptions): Promise<SnapshotDescriptor> {
     try {
-      environment.backend.release?.(environment.sandbox);
-      return environment.descriptor;
-    } finally {
-      environment.releaseRestore();
+      return this.#snapshots().resolve(options.project);
+    } catch (error) {
+      if (options.ifMissing === "fail" || !(error instanceof YuzhicaiError)) throw error;
+      return this.prepare(options.project);
     }
   }
 
@@ -361,256 +365,19 @@ export class Yuzhicai {
 
   async destroy(sandboxId: string): Promise<void> {
     const db = this.options.db;
-    const lease = createLease("destroy", sandboxId, randomUUID());
-    if (!acquireLease(db, lease)) throw new YuzhicaiError("Sandbox destruction already in progress", 4);
-    const stop = keepLeaseAlive(db, lease);
-    try {
+    const acquired = await withDestroyLease(db, sandboxId, async () => {
       const entry = this.#ownedSandboxes().find(item => item.descriptor.sandboxId === sandboxId);
       if (!entry) throw new YuzhicaiError("Unknown detached sandbox", 2, "Choose an ID from yzc sandboxes.");
       await this.#backend().destroy({ id: sandboxId });
       updateManagedSandbox(db, entry.id, { status: "destroyed" });
-    } finally {
-      stop();
-      releaseLease(db, lease);
-    }
+    });
+    if (!acquired) throw new YuzhicaiError("Sandbox destruction already in progress", 4);
   }
 
   recover(): Promise<RecoveryResult> {
     return recoverResources({
       db: this.options.db, backendId: this.options.config.backend?.provider, backend: this.#backendFactory,
     });
-  }
-
-  /** Plain create keeps the warm commit. Runs and branch requests refresh the workspace. */
-  async #initialize(options: LaunchOptions, mode: LaunchMode = "run"): Promise<PreparedEnvironment> {
-    if (serverRole(this.options.config) === "member") return this.#initializeMember(options, mode);
-    if (mode !== "create" && (options.branch !== undefined || options.newBranch !== undefined)) {
-      throw new YuzhicaiError("--branch and --new-branch require member mode", 2, "Use --ref for standalone runs.");
-    }
-    return this.#initializeStandalone(options, mode);
-  }
-
-  /**
-   * Member mode: the builder delivers a prepared, credential-free sandbox over HTTP; this host
-   * connects to it with the member's own team key and applies only the member's runtime phase.
-   * No snapshot-phase credentials are needed and the local database stores no snapshots.
-   */
-  async #initializeMember(options: LaunchOptions, mode: LaunchMode): Promise<PreparedEnvironment> {
-    const project = this.#project(options.project);
-    const spec = this.#backendSpec();
-    const backend = this.#backend();
-    if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${options.project}`, 2, "Enable the project in runtime.toml.");
-    if (options.ref) {
-      throw new UnsupportedCapabilityError(
-        "Member mode delivers branch heads; --ref is unavailable",
-        "Use --branch for a branch the builder fetches, or a standalone configuration for arbitrary refs.",
-      );
-    }
-    if (backend.capabilities().sandboxReconnection !== true) {
-      throw new UnsupportedCapabilityError(
-        "Member mode needs verified sandbox reconnection (connect to a builder-delivered sandbox)",
-        "Run the team-mode prerequisite contracts; the capability fails closed until then.",
-      );
-    }
-    const client = this.#memberClient(spec);
-
-    const runtimeProfile = phaseNetworkProfile(this.options.config, options.project, "runtime", options.network);
-    const runtimeNetwork = resolveNetworkProfile(runtimeProfile, this.options.env);
-    const runtimeEnv = phaseEnvironment(this.options.config, options.project, "runtime", runtimeNetwork);
-    const secretValues = networkSecretValues(runtimeNetwork);
-
-    const jobId = randomUUID();
-    const lease = createLease("member-run", jobId, jobId);
-    if (!acquireLease(this.options.db, lease)) throw new Error("Member run lease unavailable");
-    const stopHeartbeat = keepLeaseAlive(this.options.db, lease);
-    const releaseRestore = () => {
-      stopHeartbeat();
-      releaseLease(this.options.db, lease);
-    };
-    let sandbox: SandboxRef | undefined;
-    let managedId: string | undefined;
-    let jobCreated = false;
-    let initialized = false;
-    try {
-      createJob(this.options.db, {
-        id: jobId, type: "run", projectId: options.project, backendId: spec.provider, status: "running", currentStep: "request sandbox",
-        attempt: 1, createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), finishedAt: null, error: null, result: null,
-      });
-      jobCreated = true;
-      const logger = new JobLogger(this.options.jobsDir, jobId, secretValues);
-      await logger.step("request sandbox");
-      const delivery = await client.deliver(options.project, {
-        ...(mode === "create" && !options.branch && !options.newBranch ? { prepared: true } : {}),
-        ...(options.branch !== undefined ? { branch: options.branch } : {}),
-        ...(options.newBranch !== undefined ? { newBranch: options.newBranch } : {}),
-      });
-
-      sandbox = { id: delivery.sandboxId };
-      managedId = registerManagedSandbox(this.options.db, {
-        id: randomUUID(), backendId: spec.provider, providerSandboxRef: sandbox.id, jobId, status: "preparing",
-        createdAt: new Date().toISOString(), expiresAt: null,
-        metadata: JSON.stringify({ snapshotRef: delivery.snapshotRef, serverJobId: delivery.jobId }),
-      }).id;
-
-      await this.#recordStep("connect", jobId, lease, logger);
-      sandbox = await backend.connect(sandbox);
-      const environment = await this.#finishRun({
-        mode,
-        backend, sandbox, jobId, managedId, lease, releaseRestore, logger, secretValues, env: runtimeEnv,
-        projectId: options.project, backendId: spec.provider, project: { ...project, workspace: delivery.workspace },
-        snapshotRef: delivery.snapshotRef, runtimeNetwork,
-      });
-      initialized = true;
-      return environment;
-    } catch (error) {
-      return await this.#failRun(error, { backend, sandbox, managedId, jobId, jobCreated, secretValues });
-    } finally {
-      if (!initialized) releaseRestore();
-    }
-  }
-
-  async #initializeStandalone(options: LaunchOptions, mode: LaunchMode): Promise<PreparedEnvironment> {
-    const project = this.#project(options.project);
-    const spec = this.#backendSpec();
-    const backend = this.#backend();
-    if (!project.enabled) throw new YuzhicaiError(`Project is disabled: ${options.project}`, 2, "Enable the project in runtime.toml.");
-    // Both phases are validated before any provider call or secret resolution.
-    const snapshotPolicy = phaseNetworkProfile(this.options.config, options.project, "snapshot");
-    const runtimePolicy = phaseNetworkProfile(this.options.config, options.project, "runtime", options.network);
-    const prepared = mode === "create" && !options.branch && !options.newBranch;
-    const snapshotNetwork = resolveNetworkProfile(prepared ? { ...snapshotPolicy, authorization: [] } : snapshotPolicy, this.options.env);
-    const snapshotEnv = phaseEnvironment(this.options.config, options.project, "snapshot", snapshotNetwork);
-    const runtimeNetwork = resolveNetworkProfile(runtimePolicy, this.options.env);
-    const runtimeEnv = phaseEnvironment(this.options.config, options.project, "runtime", runtimeNetwork);
-    const secretValues = [...networkSecretValues(snapshotNetwork), ...networkSecretValues(runtimeNetwork)];
-    let snapshot: SnapshotDescriptor;
-    try {
-      snapshot = this.#snapshots().resolve(options.project);
-    } catch (error) {
-      if (options.ifMissing === "fail" || !(error instanceof YuzhicaiError)) throw error;
-      snapshot = await this.prepare(options.project);
-    }
-
-    const jobId = randomUUID();
-    const lease = createLease("restore", snapshot.id, jobId);
-    if (!acquireSnapshotRestore(this.options.db, lease)) {
-      throw new YuzhicaiError(`Snapshot is unavailable for restore: ${snapshot.id}`, 4, "Retry after any concurrent restore or deletion finishes.");
-    }
-    const stopHeartbeat = keepLeaseAlive(this.options.db, lease);
-    const releaseRestore = () => {
-      stopHeartbeat();
-      releaseLease(this.options.db, lease);
-    };
-
-    let sandbox: SandboxRef | undefined;
-    let managedId: string | undefined;
-    let initialized = false;
-    let jobCreated = false;
-    try {
-      const now = new Date().toISOString();
-      createJob(this.options.db, {
-        id: jobId, type: "run", projectId: options.project, backendId: spec.provider, status: "running", currentStep: "restore",
-        attempt: 1, createdAt: now, startedAt: now, finishedAt: null, error: null, result: null,
-      });
-      jobCreated = true;
-      const logger = new JobLogger(this.options.jobsDir, jobId, secretValues);
-      sandbox = await backend.restore({ ref: snapshot.snapshotRef }, {
-        network: snapshotNetwork, env: prepared ? runtimeEnv : snapshotEnv, sessionLabel: `yzc-run-${jobId}`,
-        ...(this.options.signal ? { signal: this.options.signal } : {}),
-      });
-      managedId = registerManagedSandbox(this.options.db, {
-        id: randomUUID(), backendId: spec.provider, providerSandboxRef: sandbox.id, jobId, status: "preparing",
-        createdAt: new Date().toISOString(), expiresAt: null,
-        metadata: JSON.stringify({ snapshotId: snapshot.id, snapshotRef: snapshot.snapshotRef }),
-      }).id;
-      if (!prepared) {
-        const source = mode === "create"
-          ? { delivery: true as const, branch: options.branch, newBranch: options.newBranch, base: options.branch ?? project.branch }
-          : { refresh: true as const, ...(options.ref ? { ref: options.ref } : {}) };
-        for (const command of workspaceCommands(project, source, networkSecretValues(snapshotNetwork).length > 0)) {
-          await this.#executeRun(backend, sandbox, { ...command, env: snapshotEnv }, jobId, lease, logger);
-        }
-      }
-      const environment = await this.#finishRun({
-        mode,
-        backend, sandbox, jobId, managedId, lease, releaseRestore, logger, secretValues, env: runtimeEnv,
-        projectId: options.project, backendId: spec.provider, project,
-        snapshotRef: snapshot.snapshotRef, runtimeNetwork,
-      });
-      initialized = true;
-      return environment;
-    } catch (error) {
-      return await this.#failRun(error, { backend, sandbox, managedId, jobId, jobCreated, secretValues });
-    } finally {
-      if (!initialized) releaseRestore();
-    }
-  }
-
-  async #finishRun(input: Omit<PreparedEnvironment, "descriptor"> & {
-    mode: LaunchMode;
-    projectId: string;
-    backendId: BackendSpec["provider"];
-    project: ProjectSpec;
-    snapshotRef: string;
-    runtimeNetwork: ReturnType<typeof resolveNetworkProfile>;
-  }): Promise<PreparedEnvironment> {
-    const { mode, projectId, backendId, project, snapshotRef, runtimeNetwork, ...environment } = input;
-    const { backend, sandbox, jobId, managedId, lease, logger, env: runtimeEnv } = environment;
-    await this.#recordStep("apply runtime authorizations", jobId, lease, logger);
-    await backend.applyNetwork(sandbox, runtimeNetwork, this.options.signal);
-    await this.#executeRun(backend, sandbox, shellInitialization(project, runtimeEnv), jobId, lease, logger);
-    const commitResult = await this.#executeRun(backend, sandbox, {
-      argv: ["git", "rev-parse", "HEAD"], cwd: project.workspace!, env: runtimeEnv,
-    }, jobId, lease, logger);
-    if (mode !== "run" && !commitResult.stdout.trim()) throw new ProviderError("Missing Git commit");
-    const descriptor: SandboxDescriptor = {
-      project: projectId, backend: backendId, driver: "e2b",
-      sandboxId: sandbox.id, snapshotRef, workspace: project.workspace!,
-      commit: commitResult.stdout.trim(), expiresAt: null,
-    };
-    this.options.db.$client.transaction((id: string) => {
-      if (!hasActiveLease(this.options.db, lease)) throw new Error("Restore lease lost before delivery");
-      const db = this.options.db;
-      if (mode === "run") {
-        updateManagedSandbox(db, id, { status: "delivered" });
-        return;
-      }
-      const { region, teamId } = this.#backendSpec();
-      const metadata = JSON.parse(getManagedSandbox(db, id)!.metadata);
-      updateManagedSandbox(db, id, {
-        status: "delivered", metadata: JSON.stringify({ ...metadata, region, teamId, detached: descriptor }),
-      });
-      updateJob(db, jobId, {
-        status: "succeeded", currentStep: "delivered", finishedAt: new Date().toISOString(),
-        result: JSON.stringify(descriptor),
-      });
-    }).immediate(managedId);
-    return { ...environment, descriptor };
-  }
-
-  async #failRun(error: unknown, context: {
-    backend: Backend;
-    sandbox: SandboxRef | undefined;
-    managedId: string | undefined;
-    jobId: string;
-    jobCreated: boolean;
-    secretValues: string[];
-  }): Promise<never> {
-    const { backend, sandbox, managedId, jobId, jobCreated, secretValues } = context;
-    let message = safeErrorMessage(error, secretValues);
-    let status: "destroyed" | "orphaned" = "destroyed";
-    if (sandbox) {
-      try {
-        await backend.destroy(sandbox);
-      } catch (cleanupError) {
-        status = "orphaned";
-        message += `\nSandbox ${sandbox.id} cleanup failed: ${safeErrorMessage(cleanupError, secretValues)}`;
-      }
-    }
-    if (managedId) updateManagedSandbox(this.options.db, managedId, { status });
-    if (jobCreated) updateJob(this.options.db, jobId, { status: "failed", finishedAt: new Date().toISOString(), error: message });
-    if (error instanceof YuzhicaiError) throw new YuzhicaiError(message, error.exitCode, error.fix);
-    throw new ProviderError(message);
   }
 
   #project(id: string): ProjectSpec {
@@ -630,14 +397,6 @@ export class Yuzhicai {
     return this.#backendFactory(spec.provider);
   }
 
-  #queue(spec: BackendSpec): PQueue {
-    const existing = this.#queues.get(spec.provider);
-    if (existing) return existing;
-    const queue = new PQueue({ concurrency: spec.concurrency });
-    this.#queues.set(spec.provider, queue);
-    return queue;
-  }
-
   #assertSnapshotOwner(): void {
     if (serverRole(this.options.config) === "member") {
       throw new YuzhicaiError(
@@ -655,32 +414,5 @@ export class Yuzhicai {
       config: this.options.config,
       backend: this.#backendFactory,
     });
-  }
-
-  async #recordStep(step: string, jobId: string, lease: LeaseInput, logger: JobLogger): Promise<void> {
-    if (this.options.signal?.aborted) throw new YuzhicaiError("Run cancelled", 130, "Retry when ready.");
-    updateJob(this.options.db, jobId, { currentStep: step });
-    if (!renewLease(this.options.db, lease)) throw new Error("Restore lease lost");
-    await logger.step(step);
-  }
-
-  async #executeRun(backend: Backend, sandbox: SandboxRef, command: Command, jobId: string, lease: LeaseInput, logger: JobLogger) {
-    const result = await this.#executeCommand(backend, sandbox, command, jobId, lease, logger);
-    if (result.exitCode !== 0) {
-      const step = command.argv.join(" ");
-      const detail = (result.stderr || result.stdout).trim();
-      throw new ProviderError(`${step} failed with exit code ${result.exitCode}${detail ? `: ${detail}` : ""}`);
-    }
-    return result;
-  }
-
-  async #executeCommand(backend: Backend, sandbox: SandboxRef, command: Command, jobId: string, lease: LeaseInput, logger: JobLogger) {
-    await this.#recordStep(command.label ?? command.argv.join(" "), jobId, lease, logger);
-    const result = await backend.exec(sandbox, {
-      ...command,
-      ...(this.options.signal ? { signal: this.options.signal } : {}),
-    });
-    await logger.result(result);
-    return result;
   }
 }

@@ -1,4 +1,4 @@
-import type { Backend } from "../backends/types.js";
+import { supportsDetachedSandbox, type Backend } from "../backends/types.js";
 import { snapshotLifetimeMs } from "../backends/e2b/aliyun.js";
 import { authorizationSecretReference, parseIntervalMs, serverRole, type Config } from "../config/schema.js";
 import type { AppDatabase } from "../db/database.js";
@@ -64,7 +64,7 @@ export async function runDoctor(options: {
             : "Required backend capability is missing. Credential injection needs an Agent Sandbox endpoint.",
       });
       if (backend.doctor) checks.push(...await backend.doctor());
-      if (capabilities.detachedSandbox !== true || capabilities.sandboxLifetimeIndependentOfClient !== true) {
+      if (!supportsDetachedSandbox(capabilities)) {
         checks.push({
           name: "backend.detached-sandbox",
           status: "warn",

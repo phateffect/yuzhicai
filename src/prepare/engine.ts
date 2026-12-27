@@ -1,23 +1,23 @@
 import { randomUUID } from "node:crypto";
-import type { Backend, Command, SandboxRef, SavedSnapshot } from "../backends/types.js";
+import type { Backend, SandboxRef, SavedSnapshot } from "../backends/types.js";
 import { templateFingerprint } from "../backends/e2b/template.js";
-import { backendTemplateRef, phaseNetworkProfile, aliyunTemplateSpec, type Config, type ProjectSpec } from "../config/schema.js";
+import { backendTemplateRef, phaseNetworkProfile, aliyunTemplateSpec, type Config } from "../config/schema.js";
 import type { SnapshotDescriptor } from "../core/descriptors.js";
 import { ProviderError, YuzhicaiError } from "../core/errors.js";
 import type { AppDatabase } from "../db/database.js";
-import { createJob, updateJob } from "../db/jobs.js";
-import { acquireLease, createLease, keepLeaseAlive, releaseLease, renewLease, type LeaseInput } from "../db/leases.js";
-import { registerManagedSandbox, updateManagedSandbox } from "../db/sandboxes.js";
+import { createJob, failRunningJob, updateJob } from "../db/jobs.js";
+import { acquireLease, createLease, keepLeaseAlive, releaseLease, renewLease } from "../db/leases.js";
+import { registerManagedSandbox } from "../db/sandboxes.js";
 import {
-  acquireSnapshotRestore, deleteSnapshot, getSnapshot, getSnapshotHead, insertSnapshot, publishSnapshot,
-  updatePendingSnapshot,
+  acquireSnapshotRestore, deleteSnapshot, getSnapshot, getSnapshotHead, hasProviderSnapshotRef,
+  insertSnapshot, publishSnapshot, updatePendingSnapshot,
 } from "../db/snapshots.js";
-import { JobLogger } from "../jobs/logger.js";
-import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.js";
+import { cleanupTemporary } from "../jobs/cleanup.js";
+import { JobExecution } from "../jobs/execution.js";
 import { reusableHead, snapshotMetadata } from "../snapshots/source.js";
 import { safeErrorMessage, type SecretEnvironment } from "../network/secrets.js";
 import { hostsInitialization, workspaceCommands } from "./commands.js";
-import { phaseEnvironment, shellInitialization } from "./environment.js";
+import { resolvePhase, shellInitialization } from "./environment.js";
 
 export interface PrepareEngineOptions {
   db: AppDatabase;
@@ -69,7 +69,6 @@ export class PrepareEngine {
     let managedId: string | undefined;
     let pendingId: string | undefined;
     let nativeSnapshot: SavedSnapshot | undefined;
-    let jobCreated = false;
 
     try {
       const now = new Date().toISOString();
@@ -77,11 +76,13 @@ export class PrepareEngine {
         id: jobId, type: "prepare", projectId, backendId, status: "running", currentStep: "create",
         attempt: 1, createdAt: now, startedAt: now, finishedAt: null, error: null, result: null,
       });
-      jobCreated = true;
-      const network = resolveNetworkProfile(profile, this.options.env);
-      secrets = networkSecretValues(network);
-      const env = phaseEnvironment(this.options.config, projectId, "snapshot", network);
-      const logger = new JobLogger(this.options.jobsDir, jobId, secrets);
+      const phase = resolvePhase(config, project, "snapshot", profile, this.options.env);
+      const { network, env } = phase;
+      secrets = phase.secrets;
+      const execution = new JobExecution({
+        db: this.options.db, backend, lease, jobsDir: this.options.jobsDir, secrets,
+        signal: this.options.signal, operation: "Prepare",
+      });
       const candidate = prepareOptions.clean ? undefined : reusableHead(this.options.db, projectId, backendId, Date.now());
       // A template or image change forces a clean prepare even without fingerprints (ADR-0016).
       const previous = candidate && snapshotMetadata(candidate).templateIdentity === templateIdentity ? candidate : undefined;
@@ -109,19 +110,18 @@ export class PrepareEngine {
         createdAt: new Date().toISOString(), expiresAt: null, metadata: "{}",
       }).id;
 
-      await this.#execute(backend, sandbox, { ...hostsInitialization(this.options.config.defaults.hosts), env }, jobId, lease, logger);
+      await execution.checked(sandbox, { ...hostsInitialization(config.defaults.hosts), env });
       for (const command of workspaceCommands(project, { build: previous ? "incremental" : "clean" }, secrets.length > 0)) {
-        await this.#execute(backend, sandbox, { ...command, env }, jobId, lease, logger);
+        await execution.checked(sandbox, { ...command, env });
       }
-      await this.#execute(backend, sandbox, shellInitialization(project, env), jobId, lease, logger);
-      const workspace = { cwd: project.workspace!, env };
-      await this.#execute(backend, sandbox, { ...workspace, argv: ["sync"] }, jobId, lease, logger);
-      const commitResult = await this.#execute(backend, sandbox, { ...workspace, argv: ["git", "rev-parse", "HEAD"] }, jobId, lease, logger);
-      const commit = commitResult.stdout.trim();
+      await execution.checked(sandbox, shellInitialization(project, env));
+      const cwd = project.workspace!;
+      await execution.checked(sandbox, { argv: ["sync"], cwd, env });
+      const commit = await execution.commit(sandbox, cwd, env);
 
       const snapshotId = randomUUID();
       const createdAt = this.#nextSnapshotTimestamp(projectId, backendId);
-      await this.#step("snapshot", jobId, lease, logger);
+      await execution.step("snapshot");
       nativeSnapshot = await backend.snapshot(sandbox, snapshotId, providerSnapshotName(projectId, snapshotId));
       // The provider owns the snapshot from here; the row stays pending until publication succeeds.
       pendingId = insertSnapshot(this.options.db, {
@@ -129,7 +129,7 @@ export class PrepareEngine {
         templateRef: previous?.templateRef ?? sandbox.templateRef ?? template,
         gitCommit: commit, createdAt, providerSnapshotRef: nativeSnapshot.ref, expiresAt: nativeSnapshot.expiresAt ?? null,
         status: "pending", metadata: JSON.stringify({
-          workspace: project.workspace, prepareJobId: jobId, templateIdentity,
+          workspace: cwd, prepareJobId: jobId, templateIdentity,
           preparedBy: this.options.preparedBy ?? "standalone",
           ...(project.branch ? { branch: project.branch } : {}),
         }),
@@ -138,7 +138,7 @@ export class PrepareEngine {
 
       const descriptor: SnapshotDescriptor = {
         id: snapshotId, project: projectId, backend: backendId, driver: "e2b",
-        snapshotRef: nativeSnapshot.ref, commit, workspace: project.workspace!, preparedAt: createdAt, expiresAt: nativeSnapshot.expiresAt ?? null,
+        snapshotRef: nativeSnapshot.ref, commit, workspace: cwd, preparedAt: createdAt, expiresAt: nativeSnapshot.expiresAt ?? null,
       };
       this.options.db.$client.transaction(() => {
         publishSnapshot(this.options.db, snapshotId, lease);
@@ -149,30 +149,28 @@ export class PrepareEngine {
       return descriptor;
     } catch (error) {
       const message = safeErrorMessage(error, secrets);
-      if (pendingId) updatePendingSnapshot(this.options.db, pendingId, { status: "failed" });
       if (nativeSnapshot) {
         try {
-          await backend.deleteSnapshot(nativeSnapshot);
-          if (pendingId) deleteSnapshot(this.options.db, pendingId);
+          // An insert can fail because the provider returned a reference already in use.
+          const canDelete = pendingId
+            ? updatePendingSnapshot(this.options.db, pendingId, { status: "failed" })
+            : !hasProviderSnapshotRef(this.options.db, nativeSnapshot.ref);
+          if (canDelete) {
+            await backend.deleteSnapshot(nativeSnapshot);
+            if (pendingId) deleteSnapshot(this.options.db, pendingId);
+          }
         } catch {
           // Keep the failed record for GC to retry.
         }
       }
-      if (jobCreated) updateJob(this.options.db, jobId, {
-        status: "failed", finishedAt: new Date().toISOString(), error: message,
-      });
+      failRunningJob(this.options.db, jobId, message);
       if (error instanceof YuzhicaiError) throw new YuzhicaiError(message, error.exitCode, error.fix);
       throw new ProviderError(message);
     } finally {
       try {
         if (sandbox) {
-          let status: "destroyed" | "orphaned" = "destroyed";
-          try {
-            await backend.destroy(sandbox);
-          } catch {
-            status = "orphaned";
-          }
-          if (managedId) updateManagedSandbox(this.options.db, managedId, { status });
+          const cleanup = await cleanupTemporary(this.options.db, managedId, sandbox, () => backend);
+          if (cleanup.status !== "destroyed") backend.release?.(sandbox);
         }
       } finally {
         stopHeartbeat();
@@ -191,27 +189,5 @@ export class PrepareEngine {
     const current = head ? getSnapshot(this.options.db, head.snapshotId) : undefined;
     const previous = current ? Date.parse(current.createdAt) : 0;
     return new Date(Math.max(now, previous + 1)).toISOString();
-  }
-
-  async #step(step: string, jobId: string, lease: LeaseInput, logger: JobLogger): Promise<void> {
-    if (this.options.signal?.aborted) throw new YuzhicaiError("Prepare cancelled", 130, "Retry when ready.");
-    updateJob(this.options.db, jobId, { currentStep: step });
-    if (!renewLease(this.options.db, lease)) throw new Error("Prepare lease lost");
-    await logger.step(step);
-  }
-
-  async #execute(backend: Backend, sandbox: SandboxRef, command: Command, jobId: string, lease: LeaseInput, logger: JobLogger) {
-    const step = command.label ?? command.argv.join(" ");
-    await this.#step(step, jobId, lease, logger);
-    const result = await backend.exec(sandbox, {
-      ...command,
-      ...(this.options.signal ? { signal: this.options.signal } : {}),
-    });
-    await logger.result(result);
-    if (result.exitCode !== 0) {
-      const detail = (result.stderr || result.stdout).trim();
-      throw new ProviderError(`${step} failed with exit code ${result.exitCode}${detail ? `: ${detail}` : ""}`);
-    }
-    return result;
   }
 }

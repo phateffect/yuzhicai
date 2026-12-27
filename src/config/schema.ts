@@ -403,7 +403,7 @@ export interface ConfigSources {
 }
 
 export function parseConfigSources({ config, authorizations, runtime }: ConfigSources): Config {
-  return parseConfig({
+  return normalizeConfig({
     ...configFileSchema.parse(config),
     ...authorizationsFileSchema.parse(authorizations),
     ...runtimeFileSchema.parse(runtime),
@@ -411,7 +411,11 @@ export function parseConfigSources({ config, authorizations, runtime }: ConfigSo
 }
 
 export function parseConfig(input: unknown): Config {
-  const config = configSchema.parse(input);
+  return normalizeConfig(configSchema.parse(input));
+}
+
+/** Apply project defaults and check references after validating the input shape. */
+function normalizeConfig(config: Config): Config {
   for (const [id, project] of Object.entries(config.projects)) {
     projectIdSchema.parse(id);
     project.workspace ??= `/workspace/${id}`;

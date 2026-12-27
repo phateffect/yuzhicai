@@ -1,4 +1,4 @@
-import { desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import type { AppDatabase } from "./database.js";
 import { jobs } from "./schema.js";
 
@@ -17,6 +17,12 @@ export function updateJob(db: AppDatabase, id: string, update: Partial<JobInput>
   const result = db.update(jobs).set(update).where(eq(jobs.id, id)).returning().get();
   if (!result) throw new Error(`Job not found: ${id}`);
   return result;
+}
+
+/** Recovery may have interrupted a stale job while its provider call was in flight. */
+export function failRunningJob(db: AppDatabase, id: string, error: string): void {
+  db.update(jobs).set({ status: "failed", finishedAt: new Date().toISOString(), error })
+    .where(and(eq(jobs.id, id), eq(jobs.status, "running"))).run();
 }
 
 export function listJobs(db: AppDatabase): Job[] {

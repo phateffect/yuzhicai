@@ -95,6 +95,8 @@ Local regression tests cover split-chunk output redaction, cancellation during a
 
 Local doubles exercise creation at the prepared commit without build credentials, missing-head preparation, branch checkout, member requests, scoped listing, concurrent destroy and retry. Aliyun still rejects both independent delivery commands before provisioning.
 
+Local tests with two SQLite connections cover competing recovery processes, a new job starting during recovery, and a late cleanup result after lease loss. Fake backend tests cover foreground cleanup, cancellation during the final Git check and rejection of a mismatched sandbox ID before applying member credentials. These checks provide no additional evidence of Aliyun reconnection or independent lifetime.
+
 The opt-in team-mode suite now includes a separate restoring Node process. It records the sandbox ID, applies a synthetic runtime header and exits. The parent reconnects, checks the header at an HTTPS echo service and verifies removal. Both injection probes use `https://httpbin.org/headers` with a fresh control header to detect cached responses. Client-side curl traces cannot establish downstream injection. The new checks have no live result yet. Same-key runs cannot establish cross-key control.
 
 ## Team mode prerequisites (ADR-0015)

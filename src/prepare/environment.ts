@@ -1,27 +1,35 @@
 import type { Command } from "../backends/types.js";
-import type { Config, Phase, ProjectSpec } from "../config/schema.js";
-import type { ResolvedNetworkProfile } from "../network/profiles.js";
+import type { Config, EffectiveNetworkProfile, Phase, ProjectSpec } from "../config/schema.js";
+import { networkSecretValues, resolveNetworkProfile } from "../network/profiles.js";
+import type { SecretEnvironment } from "../network/secrets.js";
+import { workspaceCommands, type RefreshSource } from "./commands.js";
 
-/** The non-secret variables of a project phase: common values, then each selected authorization's, then the phase's own. */
-export function phaseEnvironment(
-  config: Config, projectId: string, phase: Phase, network: ResolvedNetworkProfile,
-): Record<string, string> {
-  const project = config.projects[projectId];
-  if (!project) throw new Error(`Unknown project: ${projectId}`);
-  const selection = project[phase];
-  const authorizationEnvironments = selection.authorizations.map((name) => {
-    const authorization = config.authorizations[name];
-    if (!authorization) throw new Error(`Project ${projectId} references unknown authorization in its ${phase} phase: ${name}`);
-    return authorization.env ?? {};
-  });
+/** Use the same validated selection for egress and non-secret variables. */
+export function resolvePhase(
+  config: Config, project: ProjectSpec, phase: Phase, profile: EffectiveNetworkProfile, secrets?: SecretEnvironment,
+) {
+  const network = resolveNetworkProfile(profile, secrets);
+  const authorizationEnvironments = (profile.authorization ?? []).map(authorization => authorization.env ?? {});
   const env: Record<string, string> = Object.assign(
-    {}, config.defaults.env, ...authorizationEnvironments, selection.envs,
+    {}, config.defaults.env, ...authorizationEnvironments, project[phase].envs,
   );
   const hosts = Object.entries(network.headers).filter(([, headers]) => Object.keys(headers).length > 0).map(([host]) => host);
   const bypass = [...new Set([
     "localhost", "127.0.0.1", ...(env.NO_PROXY ?? "").split(","), ...(env.no_proxy ?? "").split(","), ...hosts,
   ].map((host) => host.trim().toLowerCase()).filter(Boolean))].join(",");
-  return { ...env, NO_PROXY: bypass, no_proxy: bypass };
+  return { network, env: { ...env, NO_PROXY: bypass, no_proxy: bypass }, secrets: networkSecretValues(network) };
+}
+
+/** A prepared restore keeps host rules but uses no build credentials or refresh commands. */
+export function planRestore(
+  config: Config, project: ProjectSpec, policy: EffectiveNetworkProfile, source: RefreshSource | "prepared",
+  env?: SecretEnvironment,
+) {
+  const profile = source === "prepared" ? { ...policy, authorization: [] } : policy;
+  const phase = resolvePhase(config, project, "snapshot", profile, env);
+  const refresh = source === "prepared" ? [] : workspaceCommands(project, source, phase.secrets.length > 0)
+    .map(command => ({ ...command, env: phase.env }));
+  return { ...phase, refresh };
 }
 
 const shellValue = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";

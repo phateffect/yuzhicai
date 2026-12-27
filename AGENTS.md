@@ -43,6 +43,7 @@ Use `HTTPS_PROXY=http://192.168.31.101:2080` only for downloads when needed. Nev
 - `src/backends`: internal Backend contract, Aliyun E2B adapter and template builder. One configuration has one `[backend]` with `provider = "aliyun"`.
 - `src/images`: builds with the built-in Dockerfile under `images/<provider>` and registry pushes.
 - `src/db` and `migrations`: Drizzle schema and migrations.
+- `src/jobs`: shared command execution and redacted step logs, sandbox ownership and temporary cleanup ([ADR-0021](docs/adr/0021-sandbox-job-ownership.md)).
 - `src/prepare`: Git/mise orchestration.
 - `src/snapshots`: resolve, retention and GC.
 - `src/core`: public environment-management API and recovery.
@@ -75,7 +76,7 @@ Use `HTTPS_PROXY=http://192.168.31.101:2080` only for downloads when needed. Nev
 - Use SQLite leases for cross-process exclusion; p-queue alone is insufficient.
 - Reuse the latest ready, unexpired snapshot head per project and backend; provenance metadata is informational only (ADR-0016).
 - Recheck pins, active leases and delivered sandboxes when claiming a snapshot for GC.
-- Do not destroy delivered sandboxes during recovery. Explicit destroy is limited to detached records owned by this state directory, provider, region and Team.
+- Keep foreground sandboxes `ready` under the job lease until cleanup. Reserve `delivered` for ownership transfers. Recovery skips delivered sandboxes. Cleanup of `managed_sandboxes` and explicit destroy share a per-sandbox lease. Explicit destroy is limited to detached records owned by this state directory, provider, region and Team.
 
 ## Changes
 

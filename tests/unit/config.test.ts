@@ -350,6 +350,24 @@ describe("parseConfig", () => {
 });
 
 describe("ConfigStore", () => {
+  it("preserves a hand-written runtime file with an implicit workspace when only defaults change", async () => {
+    const directory = await temporaryDirectory();
+    const store = new ConfigStore(join(directory, "config.toml"));
+    const runtime = [
+      "# Use the default workspace",
+      "[projects.app]",
+      'repository = "https://example.test/team/app.git"',
+      'branch = "main"',
+      "",
+    ].join("\n");
+    await writeFile(store.runtimeFile, runtime);
+
+    const updated = await store.update((draft) => { draft.defaults.retention = 5; });
+    expect(updated.projects.app?.workspace).toBe("/workspace/app");
+    expect((await store.load()).defaults.retention).toBe(5);
+    expect(await readFile(store.runtimeFile, "utf8")).toBe(runtime);
+  });
+
   it("reads three sibling files and writes only a changed document", async () => {
     const directory = await temporaryDirectory();
     const store = new ConfigStore(join(directory, "config.toml"));
